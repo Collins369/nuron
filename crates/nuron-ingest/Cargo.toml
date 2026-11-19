@@ -1,0 +1,25 @@
+[package]
+name = "nuron-ingest"
+version.workspace = true
+edition.workspace = true
+description = "Alchemy Yellowstone gRPC ingestion and zero-copy shard routing for Nuron."
+
+[dependencies]
+nuron-core = { path = "../nuron-core" }
+crossbeam-channel = "0.5"
+fxhash = "0.2"
+bs58 = "0.5"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
+futures = "0.3"
+yellowstone-grpc-client = "17.0.0"
+yellowstone-grpc-proto = "14.0.1"
+# Explicit rustls provider for TLS: both `ring` (quinn/solami) and `aws-lc-rs`
+# (tonic/default) end up enabled in the workspace graph, which makes rustls
+# panic on auto-selection. We install `ring` deterministically before connecting.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+
+[dev-dependencies]
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net"] }
+tokio-stream = { version = "0.1", features = ["net"] }

@@ -1,0 +1,21 @@
+# Build artifacts
+/target
+
+# Rust compiler backup files
+**/*.rs.bk
+
+# Environment & secrets (never commit)
+.env
+.env.*
+*.pem
+*.key
+*keypair*.json
+id.json
+wallet.json
+*wallet*.json
+*secret*.json
+
+# NOTE: config/tip_accounts.json is intentionally tracked. It contains only
+# deterministic placeholder Solami Beam partner-validator tip pubkeys (no secret
+# keypair material), so it must NOT be matched by any ignore rule above.
+!config/tip_accounts.json

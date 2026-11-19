@@ -1,0 +1,64 @@
+[network]
+alchemy_grpc_url = "https://solana-mainnet.streaming.alchemy.com"
+alchemy_x_token_env = "ALCHEMY_GRPC_TOKEN"
+solami_beam_endpoint = "fra.beam.solami.dev:11000"
+solami_api_key_env = "SOLAMI_SWQOS_KEY"
+region = "fra"
+commitment = "processed"
+
+[threading]
+tokio_io_cores = [0]
+shard_worker_cores = [1, 2, 3, 4]
+telemetry_core = 5
+sweeper_core = 5
+channel_capacity_per_shard = 16384
+
+[state]
+max_token_capacity = 131072
+dashmap_shards = 64
+ttl_eviction_slots = 150          # Evict inactive curves after ~60 seconds
+sweeper_interval_slots = 50
+
+[strategy]
+# Tier 1: Pre-Arming Thresholds
+arm_min_virtual_sol_lamports = 32_000_000_000
+arm_min_unique_buyers = 4
+
+# Tier 2: Execution Fire Thresholds
+fire_min_net_sol_inflow_lamports = 8_500_000_000
+fire_max_slot_window = 3
+fire_min_unique_buyers = 9
+abort_on_creator_sell = true
+
+# User Hybrid HFT Filter Criteria
+max_token_age_secs = 3600
+min_real_sol_usd = 1000.0
+max_mcap_usd = 20000.0
+min_vol_5m_usd = 1000.0
+min_total_fees_sol = 0.3
+pump_fee_bps = 125
+short_window_secs = 20
+min_short_buy_ratio_bps = 5500
+max_peak_drawdown_bps = 2000
+min_unique_buyers = 12
+min_buyer_sol_lamports = 10_000_000 # 0.01 SOL anti-dust Sybil floor for unique buyer bloom
+
+[execution]
+single_slot_strict = true
+buy_amount_usd = 20.0                    # $20.00 USD dynamic position size (resolved via LiveSolPriceOracle)
+buy_amount_lamports = 100_000_000        # 0.1 SOL legacy/fallback base trade size
+max_slippage_bps = 400                   # 4.0% max slippage tolerance on Buy and +50% TP Sell
+compute_unit_limit_buy = 120000          # 120,000 CUs (CreateIdempotent + 16-account Buy + Tip)
+compute_unit_limit_sell = 75000          # 75,000 CUs (14-account Sell + CloseAccount + Tip)
+priority_fee_micro_lamports = 25000      # 25,000 micro-lamports/CU priority fee
+beam_tip_lamports = 1000000              # 0.001 SOL Solami Beam validator tip
+take_profit_bps = 5000                   # +50.0% net take-profit after Pump.fun protocol fee
+stop_loss_bps = 1000                     # -10.0% net stop-loss after Pump.fun protocol fee
+max_hold_slots = 225                     # ~90 seconds hard hold limit for climbing positions (PT-03)
+stagnant_hold_slots = 75                 # ~30 seconds early time-stop if net_sol_out <= entry_sol_cost (PT-03)
+graduation_exit_progress_bps = 9000      # 90.0% curve progress pre-graduation exit trigger (PT-01)
+max_sell_retries = 5                     # Hard cap on InFlightSell retries before aborting (PT-01)
+wallet_keypair_env = "NURON_WALLET_KEYPAIR"
+in_flight_buy_timeout_slots = 8          # ~3.2s before unconfirmed InFlightBuy expires -> CooldownDead
+in_flight_sell_retry_slots = 3           # ~1.2s before unconfirmed InFlightSell re-claims slot and retries
+emergency_sell_slippage_bps = 10000      # 100% slippage floor (min_sol_output = 0) on SL/TimeStop/Emergency

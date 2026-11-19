@@ -1,0 +1,28 @@
+[package]
+name = "nuron-armory"
+version.workspace = true
+edition.workspace = true
+description = "Pre-armed transaction builder and hot-path byte patcher for Nuron."
+
+[dependencies]
+nuron-core = { path = "../nuron-core" }
+nuron-ingest = { path = "../nuron-ingest" }
+nuron-state = { path = "../nuron-state" }
+sha2 = "0.10"
+curve25519-dalek = "4"
+ed25519-dalek = { version = "2", features = ["fast"] }
+dashmap = "6"
+fxhash = "0.2"
+bs58 = "0.5"
+
+[dev-dependencies]
+crossbeam-channel = "0.5"
+tokio = { version = "1", features = ["rt", "macros", "time"] }
+wincode = "0.6"
+solana-pubkey = { version = "4", features = ["curve25519"] }
+solana-instruction = { version = "4", features = ["serde"] }
+solana-hash = { version = "4", features = ["serde"] }
+solana-message = { version = "6", features = ["serde", "wincode"] }
+solana-transaction = { version = "6", features = ["wincode", "verify"] }
+solana-keypair = "4"
+solana-signer = "4"

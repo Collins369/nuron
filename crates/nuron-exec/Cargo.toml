@@ -1,0 +1,33 @@
+[package]
+name = "nuron-exec"
+version.workspace = true
+edition.workspace = true
+description = "Single-slot execution gate, Ed25519 signer, and Solami Beam client for Nuron."
+
+[dependencies]
+nuron-core = { path = "../nuron-core" }
+nuron-armory = { path = "../nuron-armory" }
+nuron-state = { path = "../nuron-state" }
+nuron-ingest = { path = "../nuron-ingest" }
+fastrand = "2"
+bs58 = "0.5"
+serde_json = "1"
+crossbeam-channel = "0.5"
+fxhash = "0.2"
+solami = { version = "0.1", default-features = false, features = ["beam"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net"] }
+bincode = "1"
+# Work around solami 0.1.58 packaging: pin solana-tls-utils to 4.3.2 so it shares
+# solana-keypair v3 with solami's own Keypair (4.4.x would require keypair v4 and
+# fail to compile solami), while still accepting solana-pubkey 4.3 (required by
+# nuron-armory's solana-instruction 4). Also enable serde on solana-transaction
+# v4 so solami's internal `bincode::serialize(tx)` compiles.
+solana-tls-utils = "=4.3.2"
+solana-transaction-v4 = { package = "solana-transaction", version = "4", features = ["serde"] }
+
+[dev-dependencies]
+wincode = "0.6"
+solana-transaction = { version = "6", features = ["wincode", "verify"] }
+solana-pubkey = { version = "4", features = ["curve25519"] }
+solana-signer = "4"
+solana-keypair = "4"

@@ -1,0 +1,16 @@
+[package]
+name = "nuron-state"
+version.workspace = true
+edition.workspace = true
+description = "Sharded concurrent state table and two-tier alpha evaluation engine for Nuron."
+
+[dependencies]
+nuron-core = { path = "../nuron-core" }
+nuron-ingest = { path = "../nuron-ingest" }
+dashmap = "6"
+fxhash = "0.2"
+crossbeam-channel = "0.5"
+arc-swap = "1.9"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros", "time"] }

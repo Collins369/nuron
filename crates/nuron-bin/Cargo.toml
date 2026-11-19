@@ -1,0 +1,39 @@
+[package]
+name = "nuron-bin"
+version.workspace = true
+edition.workspace = true
+description = "Main binary entrypoint and shadow/replay benchmark runner for Nuron."
+
+[lib]
+name = "nuron_bin"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nuron-bin"
+path = "src/main.rs"
+
+[dependencies]
+nuron-core = { path = "../nuron-core" }
+nuron-ingest = { path = "../nuron-ingest" }
+nuron-state = { path = "../nuron-state" }
+nuron-armory = { path = "../nuron-armory" }
+nuron-exec = { path = "../nuron-exec" }
+crossbeam-channel = "0.5"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "sync", "signal"] }
+bs58 = "0.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# NOTE: the task text specified `solana-transaction = "3.1.0"` /
+# `solana-message = "3.1.0"` / `wincode = "0.4.5"`. The workspace is already
+# pinned to `solana-transaction = "6"` / `wincode = "0.6"` (see Cargo.lock and
+# the existing `nuron-armory` / `nuron-exec` dev-dependencies), and the
+# `wincode::deserialize::<VersionedTransaction>` + `verify_and_hash_message()`
+# verification path is already proven against v6 in
+# `crates/nuron-exec/tests/e2e_exec_pipeline_integration.rs`. We therefore use
+# the workspace-consistent v6/wincode-0.6 versions (a single version set, no
+# duplicate majors) to satisfy AC-6.4's wire-verification requirement.
+[dev-dependencies]
+solana-transaction = { version = "6", features = ["wincode", "verify"] }
+solana-message = { version = "6", features = ["serde", "wincode"] }
+wincode = "0.6"
