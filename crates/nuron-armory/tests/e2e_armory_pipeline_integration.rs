@@ -154,7 +154,7 @@ fn ac46_legacy_spl_token_pipeline_arms_and_fires() {
         .expect("Tier2Fire emitted");
     assert!(matches!(fire, EvaluationOutcome::Tier2Fire { also_armed: true, .. }));
 
-    // Armory: handle the outcome, then patch + sign a 16-account Buy.
+    // Armory: handle the outcome, then patch + sign an 18-account Buy.
     p.cache
         .handle_evaluation_outcome(&fire, Some(&p.table))
         .expect("arm from Tier2Fire");
@@ -173,10 +173,12 @@ fn ac46_legacy_spl_token_pipeline_arms_and_fires() {
         .iter()
         .map(|&i| tx.account_keys[i as usize])
         .collect();
-    assert_eq!(buy_accts.len(), 16);
+    assert_eq!(buy_accts.len(), 18);
     assert_eq!(buy_accts[8], SPL_TOKEN_PROGRAM_ID);
     assert_eq!(buy_accts[9], addrs.creator_vault);
     assert_eq!(buy_accts[1], addrs.fee_recipient);
+    assert_eq!(buy_accts[16], addrs.bonding_curve_v2);
+    assert_eq!(buy_accts[17], addrs.buyback_fee_recipient);
     assert_eq!(addrs.fee_recipient, pda::STANDARD_FEE_RECIPIENTS[0]);
 
     // BF-11: the Sell template is already pre-armed with zero extra latency.
@@ -191,9 +193,11 @@ fn ac46_legacy_spl_token_pipeline_arms_and_fires() {
         .iter()
         .map(|&i| sell_tx.account_keys[i as usize])
         .collect();
-    assert_eq!(sell_accts.len(), 14);
+    assert_eq!(sell_accts.len(), 16);
     assert_eq!(sell_accts[8], addrs.creator_vault, "Sell #8 = creator_vault");
     assert_eq!(sell_accts[9], SPL_TOKEN_PROGRAM_ID, "Sell #9 = token_program");
+    assert_eq!(sell_accts[14], addrs.bonding_curve_v2);
+    assert_eq!(sell_accts[15], addrs.buyback_fee_recipient);
 
     // PT-04 / CC-12: the pre-armed Sell now includes CloseAccount (index 3).
     assert_eq!(sell_tx.instructions.len(), 5, "Sell has 5 instructions");

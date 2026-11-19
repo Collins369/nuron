@@ -386,7 +386,7 @@ impl ArmoryCache {
     /// **except** mints whose lifecycle stage in `table` is an active position
     /// (`InFlightBuy | PositionOpen | InFlightSell`) (ST-02 / CC-17).
     ///
-    /// This keeps the `701B` `ArmedSellTemplate` hot in cache across the entire
+    /// This keeps the `767B` `ArmedSellTemplate` hot in cache across the entire
     /// `225`-slot hold window so a late exit never recompiles. Counts exact
     /// removals inside the `retain` closure (F-17) so the `len` atomic stays
     /// exactly synchronized with the true map size.

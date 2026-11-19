@@ -656,7 +656,7 @@ fn build_workload(user: [u8; 32]) -> (Vec<ReplayScriptItem>, u64) {
         R_TOK,
         base + 5,
     )));
-    // Reserve appreciation -> +50% TakeProfit -> 701B Sell.
+    // Reserve appreciation -> +50% TakeProfit -> 767B Sell.
     script.push(ReplayScriptItem::Frame(curve_account_update(
         bc1,
         base + 6,
@@ -716,7 +716,7 @@ fn build_workload(user: [u8; 32]) -> (Vec<ReplayScriptItem>, u64) {
         R_TOK,
         base + 11,
     )));
-    // Reserve collapse -> -10% StopLoss -> 701B Sell.
+    // Reserve collapse -> -10% StopLoss -> 767B Sell.
     script.push(ReplayScriptItem::Frame(curve_account_update(
         bc2,
         base + 12,
@@ -782,7 +782,7 @@ impl ReplayBenchmarkRunner {
 
         let exec = rt.block_on(runtime.run(transport));
 
-        // Verify every dispatched wire structurally (802B Buy / 701B Sell,
+        // Verify every dispatched wire structurally (870B Buy / 767B Sell,
         // single-signer V0 header). Full wincode verification runs in the test.
         let wires = runtime
             .position_mgr
@@ -794,7 +794,7 @@ impl ReplayBenchmarkRunner {
             .collect::<Vec<_>>();
         let all_wires_verified = !wires.is_empty()
             && wires.iter().all(|w| {
-                (w.len() == 802 || w.len() == 701) && w.len() > 67 && w[0] == 1 && w[65] == 0x80
+                (w.len() == 870 || w.len() == 767) && w.len() > 67 && w[0] == 1 && w[65] == 0x80
             });
 
         let mut ingest: Vec<u64> = Vec::new();

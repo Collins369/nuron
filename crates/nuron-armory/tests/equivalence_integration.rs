@@ -175,6 +175,8 @@ fn reference_buy_instructions(
     let mut buy_data = vec![102, 6, 61, 18, 1, 218, 235, 234];
     buy_data.extend_from_slice(&0u64.to_le_bytes());
     buy_data.extend_from_slice(&0u64.to_le_bytes());
+    buy_data.push(1u8); // track_volume OptionBool
+    buy_data.push(1u8); // partial_fill OptionBool
     let mut transfer_data = 2u32.to_le_bytes().to_vec();
     transfer_data.extend_from_slice(&0u64.to_le_bytes());
 
@@ -220,6 +222,8 @@ fn reference_buy_instructions(
                 sol_meta(&addrs.user_volume_accumulator, false, true),
                 sol_meta(&addrs.fee_config, false, false),
                 sol_meta(&pda::PUMP_FEE_PROGRAM_ID, false, false),
+                sol_meta(&addrs.bonding_curve_v2, false, false),
+                sol_meta(&addrs.buyback_fee_recipient, false, true),
             ],
             data: buy_data,
         },
@@ -280,6 +284,8 @@ fn reference_sell_instructions(
                 sol_meta(&pda::PUMP_PROGRAM_ID, false, false),
                 sol_meta(&addrs.fee_config, false, false),
                 sol_meta(&pda::PUMP_FEE_PROGRAM_ID, false, false),
+                sol_meta(&addrs.bonding_curve_v2, false, false),
+                sol_meta(&addrs.buyback_fee_recipient, false, true),
             ],
             data: sell_data,
         },

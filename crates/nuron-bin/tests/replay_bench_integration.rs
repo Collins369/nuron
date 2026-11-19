@@ -3,7 +3,7 @@
 //! Runs [`ReplayBenchmarkRunner`] in multi-threaded mode, asserts the `< 80 us`
 //! tick-to-trade gate in release mode, verifies the `from_slot` mid-stream
 //! disconnect & gap recovery (0 missed trades), and cryptographically verifies
-//! every `802B` Buy and `701B` Sell+CloseAccount wire via upstream Solana.
+//! every `870B` Buy and `767B` Sell+CloseAccount wire via upstream Solana.
 
 use nuron_bin::replay_bench::ReplayBenchmarkRunner;
 use solana_transaction::versioned::VersionedTransaction;
@@ -19,12 +19,12 @@ fn replay_benchmark_full_pipeline() {
     assert_eq!(report.positions_closed, 2, "both positions closed");
     assert!(report.all_wires_verified, "all wires structurally verified");
 
-    // AC-6.4: all 802B Buy and 701B Sell+CloseAccount wires pass upstream
+    // AC-6.4: all 870B Buy and 767B Sell+CloseAccount wires pass upstream
     // Solana signature & wire verification.
     assert_eq!(report.dispatched_wires.len(), 4, "2 buys + 2 sells");
     for wire in &report.dispatched_wires {
         assert!(
-            wire.len() == 802 || wire.len() == 701,
+            wire.len() == 870 || wire.len() == 767,
             "unexpected wire length {}",
             wire.len()
         );

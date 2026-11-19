@@ -1,5 +1,5 @@
-//! Integration tests for the raw V0 wire template compiler: 16-account
-//! `PumpFun::Buy` and 14-account `PumpFun::Sell` layouts, offset recording, and
+//! Integration tests for the raw V0 wire template compiler: 18-account
+//! `PumpFun::Buy` and 16-account `PumpFun::Sell` layouts, offset recording, and
 //! the CC-10 header / sentinel invariants (AC-4.2).
 
 use nuron_armory::pda::{
@@ -35,8 +35,8 @@ fn ac42_buy_template_has_exact_wire_layout() {
     let buy = ArmedBuyTemplate::compile(MINT, CREATOR, USER, SPL_TOKEN_PROGRAM_ID, false, 120_000, 7)
         .expect("buy compiles");
 
-    // MT-01: ~802B active wire in a [u8; 1232] buffer.
-    assert_eq!(buy.wire_len, 802);
+    // MT-01: ~870B active wire in a [u8; 1232] buffer (2026 18-account buy).
+    assert_eq!(buy.wire_len, 870);
     assert_eq!(buy.wire_bytes.len(), 1232);
 
     // BF-10 / CC-10 single-signer V0 header invariants.
@@ -44,11 +44,11 @@ fn ac42_buy_template_has_exact_wire_layout() {
     assert_eq!(buy.wire_bytes[65], 0x80, "V0 version prefix");
     assert_eq!(buy.wire_bytes[66], 1, "num_required_signatures == 1");
     assert_eq!(buy.wire_bytes[67], 0, "num_readonly_signed == 0");
-    assert_eq!(buy.wire_bytes[68], 11, "num_readonly_unsigned == 11 (19 accounts)");
+    assert_eq!(buy.wire_bytes[68], 12, "num_readonly_unsigned == 12 (21 accounts)");
 
     let tx = DecodedVersionedTransaction::deserialize(&buy.wire_bytes[..buy.wire_len])
         .expect("buy deserializes");
-    assert_eq!(tx.account_keys.len(), 19, "19 unique static accounts");
+    assert_eq!(tx.account_keys.len(), 21, "21 unique static accounts");
     assert_eq!(tx.instructions.len(), 5, "5 instructions");
     assert_eq!(tx.num_required_signatures, 1);
     assert_eq!(tx.num_readonly_signed, 0);
@@ -61,10 +61,11 @@ fn ac42_buy_account_idl_order_is_exact() {
     let tx = DecodedVersionedTransaction::deserialize(&buy.wire_bytes[..buy.wire_len]).unwrap();
     let addrs = DerivedPumpAddresses::derive(&MINT, &CREATOR, &USER, &SPL_TOKEN_PROGRAM_ID, false);
 
-    // Instruction #4 (index 3) is PumpFun::Buy with 16 accounts in IDL order.
+    // Instruction #4 (index 3) is PumpFun::Buy with 18 accounts: 16 IDL
+    // accounts + bonding_curve_v2 and buyback_fee_recipient.
     assert_eq!(program_id(&tx, 3), PUMP_PROGRAM_ID);
     let accts = resolve_accounts(&tx, 3);
-    assert_eq!(accts.len(), 16);
+    assert_eq!(accts.len(), 18);
     assert_eq!(accts[0], addrs.global);
     assert_eq!(accts[1], addrs.fee_recipient);
     assert_eq!(accts[2], MINT);
@@ -81,34 +82,43 @@ fn ac42_buy_account_idl_order_is_exact() {
     assert_eq!(accts[13], addrs.user_volume_accumulator);
     assert_eq!(accts[14], addrs.fee_config);
     assert_eq!(accts[15], pda::PUMP_FEE_PROGRAM_ID);
+    assert_eq!(accts[16], addrs.bonding_curve_v2, "[16] == bonding_curve_v2");
+    assert_eq!(
+        accts[17], addrs.buyback_fee_recipient,
+        "[17] == buyback_fee_recipient"
+    );
 
-    // The buy instruction data is discriminator + amount + max_sol_cost (24B).
+    // The 2026 buy instruction data is discriminator + amount + max_sol_cost +
+    // track_volume OptionBool + partial_fill OptionBool (26B; [1, 1]).
     let data = &tx.instructions[3].data;
-    assert_eq!(data.len(), 24);
+    assert_eq!(data.len(), 26);
     assert_eq!(&data[0..8], &BUY_DISCRIMINATOR);
+    assert_eq!(&data[24..26], &[1u8, 1u8]);
 }
 
 #[test]
 fn ac42_sell_account_idl_order_is_exact_with_swapped_vault_and_token() {
     let sell = ArmedSellTemplate::compile(MINT, CREATOR, USER, SPL_TOKEN_PROGRAM_ID, false, 75_000, 7)
         .expect("sell compiles");
-    // MT-01 / PT-04 / CC-12: ~701B active wire (694 + 7 for CloseAccount).
-    assert_eq!(sell.wire_len, 701);
+    // MT-01 / PT-04 / CC-12: ~767B active wire (2026 16-account sell +
+    // CloseAccount).
+    assert_eq!(sell.wire_len, 767);
     assert_eq!(sell.wire_bytes[0], 1);
     assert_eq!(sell.wire_bytes[65], 0x80);
     assert_eq!(sell.wire_bytes[66], 1);
     assert_eq!(sell.wire_bytes[67], 0);
-    assert_eq!(sell.wire_bytes[68], 9, "num_readonly_unsigned == 9 (16 accounts)");
+    assert_eq!(sell.wire_bytes[68], 10, "num_readonly_unsigned == 10 (18 accounts)");
 
     let tx = DecodedVersionedTransaction::deserialize(&sell.wire_bytes[..sell.wire_len]).unwrap();
-    assert_eq!(tx.account_keys.len(), 16, "16 unique static accounts");
+    assert_eq!(tx.account_keys.len(), 18, "18 unique static accounts");
     assert_eq!(tx.instructions.len(), 5, "5 instructions");
 
     let addrs = DerivedPumpAddresses::derive(&MINT, &CREATOR, &USER, &SPL_TOKEN_PROGRAM_ID, false);
-    // Instruction #3 (index 2) is PumpFun::Sell with 14 accounts in IDL order.
+    // Instruction #3 (index 2) is PumpFun::Sell with 16 accounts: 14 IDL
+    // accounts + bonding_curve_v2 and buyback_fee_recipient.
     assert_eq!(program_id(&tx, 2), PUMP_PROGRAM_ID);
     let accts = resolve_accounts(&tx, 2);
-    assert_eq!(accts.len(), 14);
+    assert_eq!(accts.len(), 16);
     assert_eq!(accts[0], addrs.global);
     assert_eq!(accts[1], addrs.fee_recipient);
     assert_eq!(accts[2], MINT);
@@ -124,6 +134,11 @@ fn ac42_sell_account_idl_order_is_exact_with_swapped_vault_and_token() {
     assert_eq!(accts[11], PUMP_PROGRAM_ID);
     assert_eq!(accts[12], addrs.fee_config);
     assert_eq!(accts[13], pda::PUMP_FEE_PROGRAM_ID);
+    assert_eq!(accts[14], addrs.bonding_curve_v2, "[14] == bonding_curve_v2");
+    assert_eq!(
+        accts[15], addrs.buyback_fee_recipient,
+        "[15] == buyback_fee_recipient"
+    );
 
     let data = &tx.instructions[2].data;
     assert_eq!(data.len(), 24);
@@ -198,9 +213,9 @@ fn ac42_sentinel_tip_account_is_unique_and_in_writable_non_signers() {
     // BF-03: the sentinel appears exactly once, and no OTHER static key equals it.
     let count = tx.account_keys.iter().filter(|k| **k == SENTINEL_TIP_ACCOUNT).count();
     assert_eq!(count, 1);
-    // The sentinel is within the writable non-signer range [1, 19-11).
+    // The sentinel is within the writable non-signer range [1, 21-12).
     let idx = tx.account_keys.iter().position(|k| *k == SENTINEL_TIP_ACCOUNT).unwrap();
-    assert!((1..8).contains(&idx), "sentinel index {idx} must be a writable non-signer");
+    assert!((1..9).contains(&idx), "sentinel index {idx} must be a writable non-signer");
 }
 
 #[test]

@@ -39,6 +39,7 @@ fn frankfurt_network() -> NetworkConfig {
         solami_api_key_env: "SOLAMI_SWQOS_KEY".to_string(),
         region: FRA_REGION_TAG.to_string(),
         commitment: "processed".to_string(),
+        rpc_http_url: None,
     }
 }
 

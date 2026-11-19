@@ -244,14 +244,14 @@ fn ac56_full_e2e_pipeline_two_trades() {
     assert!(events.iter().any(|e| matches!(e, nuron_exec::PositionEvent::PositionClosed { .. })));
     assert_eq!(p.manager.active_position(), ActivePositionState::Idle);
 
-    // --- Verify the dispatched wire transactions (802B Buy + 701B Sell). ---
+    // --- Verify the dispatched wire transactions (870B Buy + 767B Sell). ---
     let wires = recorded_wires(&p);
     assert!(wires.len() >= 2, "expected a Buy and a Sell wire, got {}", wires.len());
     let buy_wire = &wires[0];
     let sell_wire = &wires[1];
 
-    assert_eq!(buy_wire.len(), 802, "802B Buy wire");
-    assert_eq!(sell_wire.len(), 701, "701B Sell+CloseAccount wire");
+    assert_eq!(buy_wire.len(), 870, "870B Buy wire");
+    assert_eq!(sell_wire.len(), 767, "767B Sell+CloseAccount wire");
     verify_wire(buy_wire);
     verify_wire(sell_wire);
 

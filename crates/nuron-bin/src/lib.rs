@@ -8,8 +8,9 @@
 #![deny(warnings)]
 #![forbid(unsafe_code)]
 
+use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,7 +19,10 @@ use nuron_armory::WalletSigner;
 use nuron_core::clock::GlobalChainClock;
 use nuron_core::config::NuronConfig;
 use nuron_core::pinning::pin_current_thread;
-use nuron_core::telemetry::{LatencyEvent, TelemetryRingBuffer};
+use nuron_core::telemetry::{
+    beam_error_label, format_dispatch_line, DispatchTelemetryRecord, LatencyEvent,
+    RuntimeCounters, TelemetryRingBuffer,
+};
 use nuron_exec::beam_client::{BeamTransport, RecordingBeamTransport, SolamiBeamClient};
 use nuron_exec::position_mgr::{PositionEvent, PositionManager};
 use nuron_exec::slot_gate::SlotExecutionGate;
@@ -31,10 +35,19 @@ use nuron_ingest::router::ShardRouter;
 use nuron_ingest::CommitmentLevel;
 use nuron_state::evaluator::{AlphaEvaluator, EvaluationOutcome};
 use nuron_state::oracle::LiveSolPriceOracle;
+use nuron_state::oracle_refresher::{
+    spawn_sol_usd_oracle_refresher, SolUsdOracleRefresherConfig, SolUsdPriceRefreshSource,
+};
 use nuron_state::shard_worker::ShardEventHook;
-use nuron_state::{ShardWorker, TokenStateTable, TtlSweeper, DEFAULT_MAX_STALENESS_SLOTS};
+use nuron_state::{
+    ShardWorker, TokenStateTable, TtlSweeper, DEFAULT_MAX_STALENESS_SLOTS,
+};
 
 pub mod replay_bench;
+pub mod sol_usd_refresh;
+
+/// Default Core-5 heartbeat cadence (`Fix B`).
+pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Default minimum-lot canary position size: `0.01 SOL` (`10,000,000` lamports).
 pub const DEFAULT_CANARY_LAMPORTS: u64 = nuron_exec::position_mgr::MAX_CANARY_LAMPORTS;
@@ -280,6 +293,180 @@ pub struct RuntimeTelemetrySnapshot {
     /// Whether a real non-zero chain blockhash (e.g. from `blocks_meta`) has
     /// been observed by the ingest router.
     pub has_valid_blockhash: bool,
+
+    // --- Fix A / Fix B: oracle freshness + live entry telemetry -----------
+    /// Current SOL/USD oracle price in micro-USD (`0` when uninitialized).
+    pub oracle_price_micro_usd: u64,
+    /// Age of the last oracle update in slots at the final clock slot.
+    pub oracle_age_slots: u64,
+    /// Number of currently armed transaction templates.
+    pub armed_count: u64,
+    /// Total `Tier2Fire` Buy attempts (dispatched + rejected).
+    pub buys_attempted: u64,
+    /// Total Beam packets accepted by the transport.
+    pub packets_sent: u64,
+    /// Total Beam packets rejected by the transport.
+    pub packets_failed: u64,
+    /// Buy attempts rejected because the SOL/USD oracle was stale.
+    pub reject_oracle_stale: u64,
+    /// Buy attempts rejected because no real chain blockhash was available.
+    pub reject_blockhash: u64,
+    /// Tier-1/Tier-2 hybrid-filter rejections on oracle-fresh evaluations.
+    pub reject_filter: u64,
+    /// Total failed Beam dispatches (all transport categories).
+    pub beam_errors: u64,
+    /// Dispatches that failed because no live QUIC session was connected.
+    pub beam_error_not_wired: u64,
+    /// Dispatches rejected/timed out by the transport.
+    pub beam_error_send_failed: u64,
+    /// Dispatches that failed local wire/options validation.
+    pub beam_error_payload: u64,
+    /// Dispatches that failed for any other transport reason.
+    pub beam_error_other: u64,
+    /// Label of the most recent Beam error (`"none"` when none).
+    pub last_beam_error: &'static str,
+}
+
+/// A point-in-time snapshot of the Core-5 heartbeat line (`Fix B`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeartbeatSnapshot {
+    /// gRPC frames received.
+    pub frames: u64,
+    /// Applied clock (slot/blockhash) updates.
+    pub clock_updates: u64,
+    /// SOL/USD price in micro-USD (`0` = uninitialized).
+    pub oracle_price_micro_usd: u64,
+    /// Age of the last oracle update in slots.
+    pub oracle_age_slots: u64,
+    /// Currently armed templates.
+    pub armed_count: u64,
+    /// Total Buy attempts.
+    pub buys_attempted: u64,
+    /// Beam packets sent / failed.
+    pub packets_sent: u64,
+    /// Beam packets failed.
+    pub packets_failed: u64,
+    /// Rejection-reason counters.
+    pub reject_oracle_stale: u64,
+    /// Rejection-reason counters.
+    pub reject_blockhash: u64,
+    /// Rejection-reason counters.
+    pub reject_filter: u64,
+    /// Beam transport error breakdown.
+    pub beam_errors: u64,
+    /// Beam transport error breakdown.
+    pub beam_error_not_wired: u64,
+    /// Beam transport error breakdown.
+    pub beam_error_send_failed: u64,
+    /// Beam transport error breakdown.
+    pub beam_error_payload: u64,
+    /// Beam transport error breakdown.
+    pub beam_error_other: u64,
+    /// Label of the most recent Beam error (`"none"` when none).
+    pub last_beam_error: &'static str,
+}
+
+/// Render a fixed-width USD price from micro-USD **without** floating point, so
+/// the heartbeat line is deterministic and testable.
+pub fn format_micro_usd(micro_usd: u64) -> String {
+    format!("{}.{:06}", micro_usd / 1_000_000, micro_usd % 1_000_000)
+}
+
+/// Render the compact single-line Core-5 heartbeat (`Fix B`).
+///
+/// The exact key set and order are stable so operators (and tests) can parse
+/// the line: `frames`, `clock_updates`, `oracle_price_usd`, `oracle_age_slots`,
+/// `armed_count`, `buys_attempted`, `packets_sent`, `packets_failed`,
+/// `reject_oracle_stale`, `reject_blockhash`, `reject_filter`, plus the Beam
+/// transport error breakdown (`beam_errors`, per-category counts, and
+/// `last_beam_error`).
+pub fn format_heartbeat(snapshot: &HeartbeatSnapshot) -> String {
+    format!(
+        "heartbeat: frames={} clock_updates={} oracle_price_usd={} oracle_age_slots={} \
+         armed_count={} buys_attempted={} packets_sent={} packets_failed={} \
+         reject_oracle_stale={} reject_blockhash={} reject_filter={} \
+         beam_errors={} beam_err_not_wired={} beam_err_send_failed={} \
+         beam_err_payload={} beam_err_other={} last_beam_error={}",
+        snapshot.frames,
+        snapshot.clock_updates,
+        format_micro_usd(snapshot.oracle_price_micro_usd),
+        snapshot.oracle_age_slots,
+        snapshot.armed_count,
+        snapshot.buys_attempted,
+        snapshot.packets_sent,
+        snapshot.packets_failed,
+        snapshot.reject_oracle_stale,
+        snapshot.reject_blockhash,
+        snapshot.reject_filter,
+        snapshot.beam_errors,
+        snapshot.beam_error_not_wired,
+        snapshot.beam_error_send_failed,
+        snapshot.beam_error_payload,
+        snapshot.beam_error_other,
+        snapshot.last_beam_error,
+    )
+}
+
+/// The Core-5 heartbeat loop: print one compact line every `interval`, in
+/// 200 ms slices so shutdown is observed promptly, plus a final line at
+/// shutdown. Runs **only** on the pinned telemetry core — shard cores 1–4 never
+/// perform stdout I/O.
+pub fn run_heartbeat_loop<F>(shutdown: &AtomicBool, interval: Duration, mut snapshot: F)
+where
+    F: FnMut() -> HeartbeatSnapshot,
+{
+    let slice = Duration::from_millis(200).min(interval);
+    let mut elapsed = Duration::ZERO;
+    while !shutdown.load(Ordering::Acquire) {
+        std::thread::sleep(slice);
+        elapsed = elapsed.saturating_add(slice);
+        if elapsed >= interval {
+            elapsed = Duration::ZERO;
+            emit_heartbeat(&snapshot());
+        }
+    }
+    // Always surface the final state, even for runs shorter than one interval.
+    emit_heartbeat(&snapshot());
+}
+
+/// Write one heartbeat line to stdout and flush it immediately.
+fn emit_heartbeat(snapshot: &HeartbeatSnapshot) {
+    let mut stdout = std::io::stdout().lock();
+    let _ = writeln!(stdout, "{}", format_heartbeat(snapshot));
+    let _ = stdout.flush();
+}
+
+/// Write one `[DISPATCH]` line and flush it immediately.
+fn emit_dispatch(record: &DispatchTelemetryRecord) {
+    let mut stdout = std::io::stdout().lock();
+    let _ = writeln!(stdout, "{}", format_dispatch_line(record));
+    let _ = stdout.flush();
+}
+
+/// The Core-5 dispatch telemetry loop: drain signed Buy/Sell dispatch records
+/// and print `[DISPATCH] side=... slot=... mint=<base58> tx_sig=<base58>`.
+///
+/// Runs **only** on the pinned telemetry core, so base58 formatting and stdout
+/// I/O never touch shard cores 1–4. Records are pushed by
+/// [`PositionManager`] with a non-blocking `try_send`.
+pub fn run_dispatch_telemetry_loop(
+    shutdown: &AtomicBool,
+    receiver: &crossbeam_channel::Receiver<DispatchTelemetryRecord>,
+) {
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        match receiver.recv_timeout(Duration::from_millis(200)) {
+            Ok(record) => emit_dispatch(&record),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+    // Flush anything queued before shutdown.
+    while let Ok(record) = receiver.try_recv() {
+        emit_dispatch(&record);
+    }
 }
 
 /// The fully-wired multi-threaded runtime orchestrator (blueprint Sections 1,
@@ -305,7 +492,17 @@ pub struct NuronRuntime<B: BeamTransport + Send + Sync + 'static = RecordingBeam
     pub tip_rotator: Arc<TipRotator>,
     pub position_mgr: Arc<PositionManager<B, 4096>>,
     pub shutdown: Arc<AtomicBool>,
+    /// Shared lock-free live entry / rejection counters (`Fix B`).
+    pub counters: Arc<RuntimeCounters>,
     blockhash_fallback: Option<Arc<dyn BlockhashFallbackSource>>,
+    /// Optional Core-5 SOL/USD out-of-band refresh source (`Fix A`).
+    sol_usd_refresh_source: Option<Arc<dyn SolUsdPriceRefreshSource>>,
+    sol_usd_refresher_config: SolUsdOracleRefresherConfig,
+    heartbeat_interval: Duration,
+    /// Receiver side of the Core-5 dispatch telemetry channel. Taken exactly
+    /// once by [`Self::run`] and drained on the pinned telemetry core.
+    dispatch_telemetry_rx:
+        std::sync::Mutex<Option<crossbeam_channel::Receiver<DispatchTelemetryRecord>>>,
 }
 
 impl NuronRuntime<RecordingBeamTransport> {
@@ -406,6 +603,10 @@ impl<B: BeamTransport + Send + Sync + 'static> NuronRuntime<B> {
         let slot_gate = Arc::new(SlotExecutionGate::new());
         let tip_rotator = Arc::new(tip_rotator);
         let shutdown = Arc::new(AtomicBool::new(false));
+        let counters = Arc::new(RuntimeCounters::new());
+        // Bounded, non-blocking (try_send) Core-5 dispatch telemetry channel.
+        let (dispatch_tx, dispatch_rx) =
+            crossbeam_channel::bounded::<DispatchTelemetryRecord>(1024);
 
         let beam_api_key = config
             .network
@@ -431,7 +632,9 @@ impl<B: BeamTransport + Send + Sync + 'static> NuronRuntime<B> {
             Arc::clone(&clock),
             beam,
             config.state.ttl_eviction_slots,
-        );
+        )
+        .with_runtime_counters(Arc::clone(&counters))
+        .with_dispatch_telemetry(dispatch_tx);
 
         // Per-mode configuration (ST-04).
         match mode {
@@ -469,8 +672,35 @@ impl<B: BeamTransport + Send + Sync + 'static> NuronRuntime<B> {
             tip_rotator,
             position_mgr,
             shutdown,
+            counters,
             blockhash_fallback: None,
+            sol_usd_refresh_source: None,
+            sol_usd_refresher_config: SolUsdOracleRefresherConfig::default(),
+            heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
+            dispatch_telemetry_rx: std::sync::Mutex::new(Some(dispatch_rx)),
         })
+    }
+
+    /// Install a Core-5 out-of-band SOL/USD refresh source (`Fix A`).
+    ///
+    /// `--shadow`/`--canary`/`--live` install the live Solana JSON-RPC
+    /// `getAccountInfo` adapter in `main`; replay leaves this unset so a
+    /// historical run remains fully deterministic.
+    pub fn with_sol_usd_refresh_source(
+        mut self,
+        source: Arc<dyn SolUsdPriceRefreshSource>,
+        config: SolUsdOracleRefresherConfig,
+    ) -> Self {
+        self.sol_usd_refresh_source = Some(source);
+        self.sol_usd_refresher_config = config;
+        self
+    }
+
+    /// Override the Core-5 heartbeat cadence (default
+    /// [`DEFAULT_HEARTBEAT_INTERVAL`] = 30 s; tests use a millisecond cadence).
+    pub fn with_heartbeat_interval(mut self, interval: Duration) -> Self {
+        self.heartbeat_interval = interval;
+        self
     }
 
     /// Override the initial replay/stream `from_slot`.
@@ -496,10 +726,50 @@ impl<B: BeamTransport + Send + Sync + 'static> NuronRuntime<B> {
         *self.position_mgr.wallet_pubkey()
     }
 
+    /// Pre-seed the SOL/USD oracle before the first gRPC frame (`Fix A`).
+    ///
+    /// The clock still holds slot `0` at this point, so a slot-less refresh
+    /// would be either wrong (stamped at `0` then instantly stale once real
+    /// slots arrive) or skipped. Instead we ask the source for its real
+    /// observation slot and stamp the oracle there, so `reject_oracle_stale`
+    /// stays `0` from the very first routed transaction.
+    ///
+    /// The blocking HTTP call runs on Tokio's blocking pool, never on a shard
+    /// core and never on the async reactor.
+    async fn seed_sol_usd_oracle_before_stream(&self) {
+        let Some(source) = self.sol_usd_refresh_source.as_ref() else {
+            return;
+        };
+        if self.oracle.sol_price_micro_usd() != 0 {
+            return;
+        }
+        let oracle = Arc::clone(&self.oracle);
+        let source = Arc::clone(source);
+        let now = nuron_state::oracle_refresher::now_unix_secs();
+        let seeded = tokio::task::spawn_blocking(move || {
+            nuron_state::oracle_refresher::seed_once(&oracle, source.as_ref(), now)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(price) = seeded {
+            eprintln!(
+                "SOL/USD oracle pre-seeded from JSON-RPC at slot {} ($ {}.{:06})",
+                self.oracle.last_updated_slot(),
+                price / 1_000_000,
+                price % 1_000_000,
+            );
+        }
+    }
+
     /// Run the full runtime: spawn core-pinned workers / sweeper / telemetry
     /// threads, drive the [`YellowstoneTransport`] stream to completion, then
     /// cleanly join every thread and return a [`RuntimeExecutionReport`].
     pub async fn run<T: YellowstoneTransport>(&self, transport: T) -> RuntimeExecutionReport {
+        // Fix A: one synchronous seed so the oracle already holds a real price
+        // and chain slot before the first gRPC transaction frame is routed.
+        self.seed_sol_usd_oracle_before_stream().await;
+
         // Pin the ingest/producer thread to the first configured I/O core so the
         // Linux scheduler can never place it on a core owned by a shard worker.
         // Without this, an unpinned ingest thread periodically landed on one of
@@ -539,12 +809,57 @@ impl<B: BeamTransport + Send + Sync + 'static> NuronRuntime<B> {
         };
 
         // Shared evaluator + a dead outcome channel (the hook drives execution).
-        let evaluator = Arc::new(AlphaEvaluator::new(
-            &self.config.strategy,
-            Arc::clone(&self.oracle),
-        ));
+        // Fix B: the evaluator tallies oracle-stale / hybrid-filter rejections.
+        let evaluator = Arc::new(
+            AlphaEvaluator::new(&self.config.strategy, Arc::clone(&self.oracle))
+                .with_runtime_counters(Arc::clone(&self.counters)),
+        );
         let (outcome_tx, outcome_rx) = crossbeam_channel::bounded::<EvaluationOutcome>(1);
         drop(outcome_rx);
+
+        // The Alchemy stream (blocks_meta + oracle + token-2022 enabled).
+        // Built before the reporter so the Core-5 heartbeat can read the live
+        // ingest counters (`Fix B`).
+        let wallet = self.wallet_pubkey();
+        let commitment: CommitmentLevel = self
+            .config
+            .network
+            .commitment
+            .parse()
+            .unwrap_or(CommitmentLevel::Processed);
+        // The resolved gRPC x-token (never rendered by `AlchemyStreamConfig`'s
+        // `Debug`, which prints `"<redacted>"`).
+        let x_token = self
+            .config
+            .network
+            .resolve_alchemy_x_token()
+            .unwrap_or_default();
+        // Live modes reconnect with a short capped backoff; replay stays instant.
+        let (reconnect_base_backoff_ms, reconnect_max_backoff_ms, reconnect_jitter_ms) =
+            match self.mode {
+                RunMode::Replay => (0, 0, 0),
+                RunMode::Shadow | RunMode::Canary | RunMode::Live => (100, 2_000, 200),
+            };
+        let stream_config = AlchemyStreamConfig {
+            endpoint: self.config.network.effective_alchemy_grpc_url(),
+            x_token,
+            commitment,
+            wallet_pubkey: wallet,
+            bonding_curve_datasize: None,
+            initial_from_slot: self.from_slot,
+            max_reconnect_attempts: u32::MAX,
+            reconnect_base_backoff_ms,
+            reconnect_max_backoff_ms,
+            reconnect_jitter_ms,
+            include_sol_usd_oracle: true,
+            include_token_2022_ata: true,
+            include_blocks_meta: true,
+        };
+        let mut runner = AlchemyStreamRunner::new(stream_config, transport, router)
+            .with_shutdown_signal(Arc::clone(&self.shutdown));
+        if let Some(fb) = &self.blockhash_fallback {
+            runner = runner.with_blockhash_fallback(Arc::clone(fb));
+        }
 
         // Core-pinned shard workers with the execution hook (ST-01).
         let mut worker_handles = Vec::new();
@@ -558,6 +873,11 @@ impl<B: BeamTransport + Send + Sync + 'static> NuronRuntime<B> {
         {
             let pm = Arc::clone(&self.position_mgr);
             let hook: ShardEventHook = Arc::new(move |event, outcome| {
+                // Fix B: `on_sharded_event` tallies every `BuyDecision` outcome
+                // (dispatched / oracle-stale / blockhash-not-ready / slot-gate /
+                // position-active / other) into the shared lock-free counters.
+                // Nothing is written to stdout here — shard cores 1–4 stay
+                // stdout/disk-I/O free.
                 let _ = pm.on_sharded_event(event, outcome);
             });
             let handle = ShardWorker::spawn_with_hook(
@@ -603,67 +923,104 @@ impl<B: BeamTransport + Send + Sync + 'static> NuronRuntime<B> {
                 .expect("failed to spawn TTL sweeper thread")
         };
 
-        // Core-pinned telemetry & position-event reporter thread.
-        let telemetry_handle = {
+        // Core-pinned telemetry & position-event reporter thread (Fix B).
+        //
+        // Prints one compact heartbeat line every `heartbeat_interval`
+        // (default 30 s) from the dedicated telemetry core. Shard cores 1–4
+        // never perform stdout I/O.
+        let heartbeat_handle = if self.mode == RunMode::Replay {
+            // Deterministic replay keeps its stdout pristine for the benchmark
+            // report; the heartbeat exists for live/shadow/canary streaming.
+            None
+        } else {
             let core = self.config.threading.telemetry_core;
             let shutdown = Arc::clone(&self.shutdown);
-            std::thread::Builder::new()
-                .name("nuron-telemetry-reporter".into())
-                .spawn(move || {
-                    let _ = pin_current_thread(core);
-                    while !shutdown.load(Ordering::Acquire) {
-                        std::thread::sleep(Duration::from_millis(200));
-                    }
-                })
-                .expect("failed to spawn telemetry reporter thread")
+            let clock = Arc::clone(&self.clock);
+            let oracle = Arc::clone(&self.oracle);
+            let armory = Arc::clone(&self.armory);
+            let pm = Arc::clone(&self.position_mgr);
+            let counters = Arc::clone(&self.counters);
+            let router = runner.router_handle();
+            let frames = runner.frames_received_handle();
+            let interval = self.heartbeat_interval;
+            Some(
+                std::thread::Builder::new()
+                    .name("nuron-telemetry-reporter".into())
+                    .spawn(move || {
+                        let _ = pin_current_thread(core);
+                        run_heartbeat_loop(&shutdown, interval, || {
+                            heartbeat_snapshot(
+                                &frames, &router, &clock, &oracle, &armory, pm.as_ref(), &counters,
+                            )
+                        });
+                    })
+                    .expect("failed to spawn telemetry reporter thread"),
+            )
         };
 
-        // The Alchemy stream (blocks_meta + oracle + token-2022 enabled).
-        let wallet = self.wallet_pubkey();
-        let commitment: CommitmentLevel = self
-            .config
-            .network
-            .commitment
-            .parse()
-            .unwrap_or(CommitmentLevel::Processed);
-        // The resolved gRPC x-token (never rendered by `AlchemyStreamConfig`'s
-        // `Debug`, which prints `"<redacted>"`).
-        let x_token = self
-            .config
-            .network
-            .resolve_alchemy_x_token()
-            .unwrap_or_default();
-        // Live modes reconnect with a short capped backoff; replay stays instant.
-        let (reconnect_base_backoff_ms, reconnect_max_backoff_ms, reconnect_jitter_ms) =
-            match self.mode {
-                RunMode::Replay => (0, 0, 0),
-                RunMode::Shadow | RunMode::Canary | RunMode::Live => (100, 2_000, 200),
-            };
-        let stream_config = AlchemyStreamConfig {
-            endpoint: self.config.network.effective_alchemy_grpc_url(),
-            x_token,
-            commitment,
-            wallet_pubkey: wallet,
-            bonding_curve_datasize: None,
-            initial_from_slot: self.from_slot,
-            max_reconnect_attempts: u32::MAX,
-            reconnect_base_backoff_ms,
-            reconnect_max_backoff_ms,
-            reconnect_jitter_ms,
-            include_sol_usd_oracle: true,
-            include_token_2022_ata: true,
-            include_blocks_meta: true,
+        // Core-pinned dispatch signature logger. Drains the lock-free dispatch
+        // channel and prints `[DISPATCH] side=... slot=... mint=<base58>
+        // tx_sig=<base58>` immediately for every live Buy/Sell. Kept off shard
+        // cores 1–4. Replay stays silent for a deterministic report.
+        let dispatch_handle = if self.mode == RunMode::Replay {
+            None
+        } else {
+            self.dispatch_telemetry_rx
+                .lock()
+                .unwrap()
+                .take()
+                .map(|receiver| {
+                    let core = self.config.threading.telemetry_core;
+                    let shutdown = Arc::clone(&self.shutdown);
+                    std::thread::Builder::new()
+                        .name("nuron-dispatch-telemetry".into())
+                        .spawn(move || {
+                            let _ = pin_current_thread(core);
+                            run_dispatch_telemetry_loop(&shutdown, &receiver);
+                        })
+                        .expect("failed to spawn dispatch telemetry thread")
+                })
         };
-        let mut runner =
-            AlchemyStreamRunner::new(stream_config, transport, router).with_shutdown_signal(Arc::clone(&self.shutdown));
-        if let Some(fb) = &self.blockhash_fallback {
-            runner = runner.with_blockhash_fallback(Arc::clone(fb));
-        }
+
+        // Core-5 SOL/USD out-of-band refresher (Fix A). Only installed when a
+        // refresh source is configured (Shadow/Canary/Live in `main`).
+        let refresher_handle = self.sol_usd_refresh_source.as_ref().map(|source| {
+            spawn_sol_usd_oracle_refresher(
+                Arc::clone(&self.oracle),
+                Arc::clone(&self.clock),
+                Arc::clone(&self.shutdown),
+                Arc::clone(source),
+                self.config.threading.telemetry_core,
+                self.sol_usd_refresher_config,
+            )
+        });
 
         let _ = runner.run().await;
         let frames_received = runner.frames_received();
         let reconnects = runner.reconnect_count();
         let last_processed_slot = runner.last_processed_slot();
+
+        // Signal shutdown, drain remaining worker events, and join all threads
+        // BEFORE snapshotting counters: the entry/rejection counters and Beam
+        // sent/failed totals are updated by the shard workers, so reading them
+        // earlier can under-count the final drained burst.
+        self.shutdown.store(true, Ordering::SeqCst);
+        for handle in worker_handles {
+            let _ = handle.join();
+        }
+        let _ = sweeper_handle.join();
+        if let Some(handle) = heartbeat_handle {
+            let _ = handle.join();
+        }
+        if let Some(handle) = dispatch_handle {
+            let _ = handle.join();
+        }
+        if let Some(handle) = refresher_handle {
+            let _ = handle.join();
+        }
+
+        let counters_snapshot = self.counters.snapshot();
+        let clock_slot = self.clock.load().slot;
         let telemetry_snapshot = {
             let router = runner.router();
             RuntimeTelemetrySnapshot {
@@ -676,16 +1033,23 @@ impl<B: BeamTransport + Send + Sync + 'static> NuronRuntime<B> {
                 unmapped_curve_events: router.unmapped_curve_events(),
                 disconnected_events: router.disconnected_events(),
                 has_valid_blockhash: router.has_valid_blockhash(),
+                oracle_price_micro_usd: self.oracle.sol_price_micro_usd(),
+                oracle_age_slots: clock_slot.saturating_sub(self.oracle.last_updated_slot()),
+                armed_count: self.armory.len() as u64,
+                buys_attempted: counters_snapshot.buys_attempted,
+                packets_sent: self.position_mgr.beam().packets_sent(),
+                packets_failed: self.position_mgr.beam().packets_failed(),
+                reject_oracle_stale: counters_snapshot.reject_oracle_stale,
+                reject_blockhash: counters_snapshot.reject_blockhash,
+                reject_filter: counters_snapshot.reject_filter,
+                beam_errors: counters_snapshot.beam_errors,
+                beam_error_not_wired: counters_snapshot.beam_error_not_wired,
+                beam_error_send_failed: counters_snapshot.beam_error_send_failed,
+                beam_error_payload: counters_snapshot.beam_error_payload,
+                beam_error_other: counters_snapshot.beam_error_other,
+                last_beam_error: beam_error_label(counters_snapshot.last_beam_error),
             }
         };
-
-        // Signal shutdown, drain remaining worker events, and join all threads.
-        self.shutdown.store(true, Ordering::SeqCst);
-        for handle in worker_handles {
-            let _ = handle.join();
-        }
-        let _ = sweeper_handle.join();
-        let _ = telemetry_handle.join();
 
         // Build the report.
         let telemetry = self.telemetry.snapshot();
@@ -721,6 +1085,44 @@ impl<B: BeamTransport + Send + Sync + 'static> NuronRuntime<B> {
             final_blockhash: clock_meta.recent_blockhash,
             telemetry_snapshot,
         }
+    }
+}
+
+/// Collect a [`HeartbeatSnapshot`] from the live, lock-free runtime state.
+///
+/// Called only from the pinned Core-5 reporter thread (and once at shutdown).
+/// Every read is a relaxed atomic load or an `ArcSwap` borrow — no locks, no
+/// allocation on shard cores.
+#[allow(clippy::too_many_arguments)]
+pub fn heartbeat_snapshot<B: BeamTransport + Send + Sync + 'static, const N: usize>(
+    frames: &Arc<AtomicU64>,
+    router: &ShardRouter,
+    clock: &GlobalChainClock,
+    oracle: &LiveSolPriceOracle,
+    armory: &ArmoryCache,
+    pm: &PositionManager<B, N>,
+    counters: &RuntimeCounters,
+) -> HeartbeatSnapshot {
+    let clock_slot = clock.load().slot;
+    let rejections = counters.snapshot();
+    HeartbeatSnapshot {
+        frames: frames.load(Ordering::Relaxed),
+        clock_updates: router.clock_updates(),
+        oracle_price_micro_usd: oracle.sol_price_micro_usd(),
+        oracle_age_slots: clock_slot.saturating_sub(oracle.last_updated_slot()),
+        armed_count: armory.len() as u64,
+        buys_attempted: rejections.buys_attempted,
+        packets_sent: pm.beam().packets_sent(),
+        packets_failed: pm.beam().packets_failed(),
+        reject_oracle_stale: rejections.reject_oracle_stale,
+        reject_blockhash: rejections.reject_blockhash,
+        reject_filter: rejections.reject_filter,
+        beam_errors: rejections.beam_errors,
+        beam_error_not_wired: rejections.beam_error_not_wired,
+        beam_error_send_failed: rejections.beam_error_send_failed,
+        beam_error_payload: rejections.beam_error_payload,
+        beam_error_other: rejections.beam_error_other,
+        last_beam_error: beam_error_label(rejections.last_beam_error),
     }
 }
 

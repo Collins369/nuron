@@ -544,8 +544,13 @@ fn is_reserved_program_id(pk: &[u8; 32]) -> bool {
 }
 
 impl ArmedBuyTemplate {
-    /// Compile a 5-instruction, 16-account `PumpFun::Buy` V0 template with
+    /// Compile a 5-instruction, 18-account `PumpFun::Buy` V0 template with
     /// placeholder dynamic fields (blockhash, tip, CU price, amount, cost).
+    ///
+    /// The deployed 2026 Pump.fun program requires two trailing remaining
+    /// accounts — `bonding_curve_v2` (read-only) and `buyback_fee_recipient`
+    /// (writable) — plus the 26-byte `OptionBool` instruction tail, otherwise
+    /// mainnet rejects the transaction with `Custom: 6062` / `6074`.
     #[allow(clippy::too_many_arguments)]
     pub fn compile(
         mint: [u8; 32],
@@ -597,7 +602,9 @@ impl ArmedBuyTemplate {
             data: vec![1u8],
         });
 
-        // 4. PumpFun::Buy (16 accounts in exact IDL order).
+        // 4. PumpFun::Buy (18 accounts: 16 IDL accounts + 2 required 2026
+        //    remaining accounts — bonding_curve_v2 read-only and
+        //    buyback_fee_recipient writable).
         let buy_accounts = vec![
             AccountMeta { pubkey: addrs.global, is_signer: false, is_writable: false },
             AccountMeta { pubkey: addrs.fee_recipient, is_signer: false, is_writable: true },
@@ -615,11 +622,22 @@ impl ArmedBuyTemplate {
             AccountMeta { pubkey: addrs.user_volume_accumulator, is_signer: false, is_writable: true },
             AccountMeta { pubkey: addrs.fee_config, is_signer: false, is_writable: false },
             AccountMeta { pubkey: pda::PUMP_FEE_PROGRAM_ID, is_signer: false, is_writable: false },
+            // [16] bonding_curve_v2 (read-only remaining account).
+            AccountMeta { pubkey: addrs.bonding_curve_v2, is_signer: false, is_writable: false },
+            // [17] buyback_fee_recipient (writable remaining account).
+            AccountMeta { pubkey: addrs.buyback_fee_recipient, is_signer: false, is_writable: true },
         ];
-        let mut buy_data = Vec::with_capacity(24);
+        // 26-byte 2026 Buy data: discriminator + amount + max_sol_cost +
+        // track_volume OptionBool + partial_fill OptionBool. Both OptionBool
+        // bytes are `1` (the current mainnet standard); `[0, 0]` and the
+        // legacy 24-byte form also simulate cleanly, but `[1, 1]` matches the
+        // live 2026 transaction shape.
+        let mut buy_data = Vec::with_capacity(26);
         buy_data.extend_from_slice(&PUMP_BUY_DISCRIMINATOR);
         buy_data.extend_from_slice(&0u64.to_le_bytes()); // amount
         buy_data.extend_from_slice(&0u64.to_le_bytes()); // max_sol_cost
+        buy_data.push(1u8); // track_volume: Some(true)
+        buy_data.push(1u8); // partial_fill: Some(true)
         instructions.push(InstructionSpec {
             program_id: pda::PUMP_PROGRAM_ID,
             accounts: buy_accounts,
@@ -666,6 +684,10 @@ impl ArmedSellTemplate {
     /// Compile a 5-instruction, 16-account `PumpFun::Sell` V0 template with
     /// an appended `TokenProgram::CloseAccount` (Instruction #4, `PT-04`/`CC-12`)
     /// and placeholder dynamic fields (blockhash, tip, CU price, amount, output).
+    ///
+    /// As with `buy`, the deployed 2026 program requires the two trailing
+    /// remaining accounts `bonding_curve_v2` (read-only) and
+    /// `buyback_fee_recipient` (writable) on `sell`.
     #[allow(clippy::too_many_arguments)]
     pub fn compile(
         mint: [u8; 32],
@@ -702,7 +724,8 @@ impl ArmedSellTemplate {
             data: cu_price_data,
         });
 
-        // 3. PumpFun::Sell (14 accounts; #8 = creator_vault, #9 = token_program).
+        // 3. PumpFun::Sell (16 accounts: 14 IDL accounts + 2 required 2026
+        //    remaining accounts; #8 = creator_vault, #9 = token_program).
         let sell_accounts = vec![
             AccountMeta { pubkey: addrs.global, is_signer: false, is_writable: false },
             AccountMeta { pubkey: addrs.fee_recipient, is_signer: false, is_writable: true },
@@ -718,6 +741,10 @@ impl ArmedSellTemplate {
             AccountMeta { pubkey: pda::PUMP_PROGRAM_ID, is_signer: false, is_writable: false },
             AccountMeta { pubkey: addrs.fee_config, is_signer: false, is_writable: false },
             AccountMeta { pubkey: pda::PUMP_FEE_PROGRAM_ID, is_signer: false, is_writable: false },
+            // [14] bonding_curve_v2 (read-only remaining account).
+            AccountMeta { pubkey: addrs.bonding_curve_v2, is_signer: false, is_writable: false },
+            // [15] buyback_fee_recipient (writable remaining account).
+            AccountMeta { pubkey: addrs.buyback_fee_recipient, is_signer: false, is_writable: true },
         ];
         let mut sell_data = Vec::with_capacity(24);
         sell_data.extend_from_slice(&PUMP_SELL_DISCRIMINATOR);

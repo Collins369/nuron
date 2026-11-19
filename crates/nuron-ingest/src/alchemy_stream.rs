@@ -761,7 +761,7 @@ pub struct StreamRunSummary {
 pub struct AlchemyStreamRunner<T: YellowstoneTransport> {
     config: AlchemyStreamConfig,
     transport: T,
-    router: ShardRouter,
+    router: Arc<ShardRouter>,
 
     last_processed_slot: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
@@ -784,7 +784,7 @@ impl<T: YellowstoneTransport> AlchemyStreamRunner<T> {
         Self {
             config,
             transport,
-            router,
+            router: Arc::new(router),
             last_processed_slot: Arc::new(AtomicU64::new(0)),
             shutdown: Arc::new(AtomicBool::new(false)),
             pong_sent_count: Arc::new(AtomicU64::new(0)),
@@ -848,7 +848,18 @@ impl<T: YellowstoneTransport> AlchemyStreamRunner<T> {
 
     /// Borrow the underlying router (for metric inspection).
     pub fn router(&self) -> &ShardRouter {
-        &self.router
+        self.router.as_ref()
+    }
+
+    /// A cloneable handle to the underlying router, so the Core-5 telemetry
+    /// reporter can read live ingest counters (`Fix B`).
+    pub fn router_handle(&self) -> Arc<ShardRouter> {
+        Arc::clone(&self.router)
+    }
+
+    /// A cloneable handle to the monotonic frames-received counter (`Fix B`).
+    pub fn frames_received_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.frames_received)
     }
 
     /// Run the stream until shutdown or the reconnect budget is exhausted.

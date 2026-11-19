@@ -158,6 +158,20 @@ pub const MAYHEM_FEE_RECIPIENTS: [[u8; 32]; 8] = [
     decode_base58_32_const("6AUH3WEHucYZyC61hqpqYUWVto5qA5hjHuNQ32GNnNxA"),
 ];
 
+/// Active mainnet Pump.fun buyback fee recipients.
+///
+/// Verified from the live on-chain `Global` account in the Phase 1 root-cause
+/// probe: the deployed 2026 program requires a writable `buyback_fee_recipient`
+/// remaining account that is a member of `global.buyback_fee_recipients`. The
+/// live Buy/Sell fixtures used `BUYBACK_FEE_RECIPIENTS[0]`, whose account is
+/// owned by the Pump fee program (`pfee...`) and exists on mainnet (208 bytes).
+///
+/// Only recipients observed as accepted by a live mainnet simulation are listed
+/// here; no synthetic/unverified pubkey is introduced.
+pub const BUYBACK_FEE_RECIPIENTS: [[u8; 32]; 1] = [
+    decode_base58_32_const("5cjcW9wExnJJiqgLjq7DEG75Pm6JBgE1hNv4B2vHXUW6"),
+];
+
 // --- PDA derivation ----------------------------------------------------------
 
 /// Create a program-derived address without searching for a bump seed.
@@ -217,6 +231,16 @@ pub fn derive_bonding_curve_pda(mint: &[u8; 32]) -> [u8; 32] {
     find_program_address(&[b"bonding-curve", mint], &PUMP_PROGRAM_ID).0
 }
 
+/// Derive the Pump.fun `bonding_curve_v2` PDA for `mint`
+/// (seeds `[b"bonding-curve-v2", mint]`).
+///
+/// The deployed 2026 Pump.fun program validates this read-only remaining
+/// account on `buy` and `sell`; supplying any other pubkey fails with
+/// `Custom: 6074 InvalidBondingCurveV2`.
+pub fn derive_bonding_curve_v2_pda(mint: &[u8; 32]) -> ([u8; 32], u8) {
+    find_program_address(&[b"bonding-curve-v2", mint], &PUMP_PROGRAM_ID)
+}
+
 /// Derive the Pump.fun creator-vault PDA for `creator`
 /// (seeds `[b"creator-vault", creator]`).
 pub fn derive_creator_vault_pda(creator: &[u8; 32]) -> [u8; 32] {
@@ -243,6 +267,8 @@ pub fn derive_ata(owner: &[u8; 32], token_program: &[u8; 32], mint: &[u8; 32]) -
 pub struct DerivedPumpAddresses {
     /// `[b"bonding-curve", mint]` under Pump.
     pub bonding_curve: [u8; 32],
+    /// `[b"bonding-curve-v2", mint]` under Pump (read-only remaining account).
+    pub bonding_curve_v2: [u8; 32],
     /// ATA `[bonding_curve, token_program, mint]`.
     pub associated_bonding_curve: [u8; 32],
     /// ATA `[user, token_program, mint]`.
@@ -261,6 +287,8 @@ pub struct DerivedPumpAddresses {
     pub fee_config: [u8; 32],
     /// The selected fee recipient (standard or Mayhem, by `is_mayhem_mode`).
     pub fee_recipient: [u8; 32],
+    /// The active global buyback fee recipient (writable remaining account).
+    pub buyback_fee_recipient: [u8; 32],
 }
 
 impl DerivedPumpAddresses {
@@ -275,6 +303,7 @@ impl DerivedPumpAddresses {
         let bonding_curve = derive_bonding_curve_pda(mint);
         Self {
             bonding_curve,
+            bonding_curve_v2: derive_bonding_curve_v2_pda(mint).0,
             associated_bonding_curve: derive_ata(&bonding_curve, token_program, mint),
             associated_user: derive_ata(user, token_program, mint),
             creator_vault: derive_creator_vault_pda(creator),
@@ -288,6 +317,7 @@ impl DerivedPumpAddresses {
             } else {
                 STANDARD_FEE_RECIPIENTS[0]
             },
+            buyback_fee_recipient: BUYBACK_FEE_RECIPIENTS[0],
         }
     }
 }
@@ -376,6 +406,41 @@ mod tests {
         // The ATAs are parameterized by token_program, so they differ.
         assert_ne!(spl.associated_bonding_curve, t22.associated_bonding_curve);
         assert_ne!(spl.associated_user, t22.associated_user);
+    }
+
+    #[test]
+    fn bonding_curve_v2_derivation_is_off_curve_and_distinct() {
+        // Live mainnet mint/address pair verified in the Phase 1 probe.
+        let mint: [u8; 32] = decode_base58_32_const("15Y7dNpQFCimexnU3LojfB5DTXtcuGQ7ek1UCpVpump");
+        let (pda, bump) = derive_bonding_curve_v2_pda(&mint);
+        assert_eq!(
+            bs58::encode(pda).into_string(),
+            "H9VhkdykqCqBr1dxtXProw7rdJ4Y5pc5Yz9mRMxCMeAA"
+        );
+        assert_eq!(
+            create_program_address(&[b"bonding-curve-v2", &mint, &[bump]], &PUMP_PROGRAM_ID),
+            Some(pda)
+        );
+        assert_ne!(pda, derive_bonding_curve_pda(&mint));
+    }
+
+    #[test]
+    fn buyback_fee_recipients_are_non_zero() {
+        for r in BUYBACK_FEE_RECIPIENTS {
+            assert_ne!(r, [0u8; 32]);
+        }
+        let addrs = DerivedPumpAddresses::derive(
+            &[0x11u8; 32],
+            &[0x22u8; 32],
+            &[0x33u8; 32],
+            &SPL_TOKEN_PROGRAM_ID,
+            false,
+        );
+        assert_eq!(addrs.buyback_fee_recipient, BUYBACK_FEE_RECIPIENTS[0]);
+        assert_eq!(
+            addrs.bonding_curve_v2,
+            derive_bonding_curve_v2_pda(&[0x11u8; 32]).0
+        );
     }
 
     #[test]

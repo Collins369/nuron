@@ -185,15 +185,57 @@ fn ac54_late_fill_while_busy_is_liquidated() {
     assert!(events.iter().any(|e| matches!(e, PositionEvent::LateFillLiquidationQueued { mint, token_balance: 700_000, slot: 12 } if *mint == mint1)));
     assert!(h.slot_gate.is_exit_pending(), "urgent exit signaled");
 
-    // Next slot drains the liquidation: dispatch a 701B Sell+CloseAccount.
+    // Next slot drains the liquidation: dispatch a 767B Sell+CloseAccount.
     let _ = h.manager.on_slot_tick(13);
     let wires = h.recorded_wires();
     // Buy(trade1) + Buy(trade2) + sell(liquidation).
     assert!(wires.len() >= 3);
     let sell_wire = wires.last().unwrap();
     let tx = DecodedVersionedTransaction::deserialize(sell_wire).expect("sell deserializes");
-    assert_eq!(sell_wire.len(), 701, "701B Sell+CloseAccount wire");
+    assert_eq!(sell_wire.len(), 767, "767B Sell+CloseAccount wire");
     assert_eq!(tx.instructions[3].data, vec![9u8], "CloseAccount [9u8] present");
+}
+
+// --- Core-5 dispatch telemetry (signature + mint visibility) ---
+
+#[test]
+fn dispatch_telemetry_emits_buy_and_sell_signature_and_mint() {
+    use nuron_core::telemetry::format_dispatch_line;
+
+    let h = Harness::new();
+    h.set_price(150_000_000, 0);
+    common::insert_curve(&h.table, MINT, V_SOL, V_TOK, R_TOK, 0);
+    assert!(matches!(
+        h.manager.on_tier2_fire(&fire(1)),
+        BuyDecision::Dispatched { .. }
+    ));
+    // Fill, then a StopLoss reserve drop dispatches the Sell.
+    let _ = h.manager.on_wallet_curve_trade(
+        MINT,
+        h.manager.wallet_pubkey(),
+        true,
+        100_000_000,
+        1_000_000,
+        V_SOL,
+        V_TOK,
+        R_TOK,
+        2,
+    );
+    let _ = h.manager.on_reserve_update(MINT, false, 100_000_000, 1_000_000_000, R_TOK, 3);
+
+    let wires = h.recorded_wires();
+    let records = h.drain_dispatches();
+    assert_eq!(records.len(), wires.len(), "one record per dispatched wire");
+    assert!(records.len() >= 2, "expected a Buy and a Sell record");
+    for (record, wire) in records.iter().zip(wires.iter()) {
+        assert_eq!(record.mint, MINT, "recorded mint matches the trade");
+        assert_eq!(&record.sig[..], &wire[1..65], "recorded sig == wire[1..65]");
+        let line = format_dispatch_line(record);
+        assert!(line.starts_with("[DISPATCH] side="));
+        assert!(line.contains("tx_sig="));
+    }
+    assert!(!records[0].is_sell, "first dispatch is the Buy");
+    assert!(records.iter().any(|r| r.is_sell), "a Sell record is emitted");
 }
 
 // --- Five-trigger sell strategy (AC-5.5 / PT-01 / PT-03) ---
@@ -356,4 +398,112 @@ fn ac55_dual_sell_confirmation_via_zeroed_ata() {
     let events = h.manager.on_wallet_ata_update(MINT, 0, 3);
     assert!(events.iter().any(|e| matches!(e, PositionEvent::PositionClosed { .. })));
     assert_eq!(h.manager.active_position(), ActivePositionState::Idle);
+}
+
+// --- Fix B: live Buy attempt / rejection classification counters ---
+
+#[test]
+fn fix_b_buy_rejection_counters_classify_every_outcome() {
+    use nuron_core::telemetry::RuntimeCounters;
+    use std::sync::Arc;
+
+    // 1. Dispatched attempt: attempted + dispatched, no rejection.
+    let counters = Arc::new(RuntimeCounters::new());
+    let h = Harness::new_with_counters(Arc::clone(&counters));
+    h.set_price(150_000_000, 0);
+    common::insert_curve(&h.table, MINT, V_SOL, V_TOK, R_TOK, 0);
+    assert!(matches!(
+        h.manager.on_tier2_fire(&fire(1)),
+        BuyDecision::Dispatched { .. }
+    ));
+    let s = counters.snapshot();
+    assert_eq!(s.buys_attempted, 1);
+    assert_eq!(s.reject_oracle_stale, 0);
+    assert_eq!(s.reject_blockhash, 0);
+    assert_eq!(h.manager.buys_dispatched(), 1);
+
+    // 2. Uninitialized oracle -> reject_oracle_stale.
+    let counters = Arc::new(RuntimeCounters::new());
+    let h = Harness::new_with_counters(Arc::clone(&counters));
+    common::insert_curve(&h.table, MINT, V_SOL, V_TOK, R_TOK, 0);
+    assert_eq!(h.manager.on_tier2_fire(&fire(1)), BuyDecision::OracleStale);
+    let s = counters.snapshot();
+    assert_eq!(s.buys_attempted, 1);
+    assert_eq!(s.reject_oracle_stale, 1);
+    assert_eq!(s.reject_blockhash, 0);
+
+    // 3. Zero startup blockhash -> BlockhashNotReady + reject_blockhash.
+    let counters = Arc::new(RuntimeCounters::new());
+    let h = Harness::new_without_blockhash_and_counters(Arc::clone(&counters));
+    common::insert_curve(&h.table, MINT, V_SOL, V_TOK, R_TOK, 0);
+    h.set_price(150_000_000, 0);
+    assert_eq!(
+        h.manager.on_tier2_fire(&fire(1)),
+        BuyDecision::BlockhashNotReady
+    );
+    let s = counters.snapshot();
+    assert_eq!(s.buys_attempted, 1);
+    assert_eq!(s.reject_blockhash, 1);
+    assert_eq!(s.reject_oracle_stale, 0);
+
+    // 4. Single-position lock -> reject_position_active.
+    let counters = Arc::new(RuntimeCounters::new());
+    let h = Harness::new_with_counters(Arc::clone(&counters));
+    h.set_price(150_000_000, 0);
+    common::insert_curve(&h.table, MINT, V_SOL, V_TOK, R_TOK, 0);
+    assert!(matches!(
+        h.manager.on_tier2_fire(&fire(1)),
+        BuyDecision::Dispatched { .. }
+    ));
+    assert!(matches!(
+        h.manager.on_tier2_fire(&fire(2)),
+        BuyDecision::PositionAlreadyActive { .. }
+    ));
+    let s = counters.snapshot();
+    assert_eq!(s.buys_attempted, 2);
+    assert_eq!(s.reject_position_active, 1);
+
+    // 5. Entry slot already claimed -> reject_slot_gate.
+    let counters = Arc::new(RuntimeCounters::new());
+    let h = Harness::new_with_counters(Arc::clone(&counters));
+    h.set_price(150_000_000, 0);
+    common::insert_curve(&h.table, MINT, V_SOL, V_TOK, R_TOK, 0);
+    let bh = h.clock.load().recent_blockhash;
+    assert!(h.slot_gate.try_claim_entry_slot_with_blockhash(1, &bh));
+    assert!(matches!(
+        h.manager.on_tier2_fire(&fire(1)),
+        BuyDecision::SlotGateRejected { slot: 1 }
+    ));
+    let s = counters.snapshot();
+    assert_eq!(s.buys_attempted, 1);
+    assert_eq!(s.reject_slot_gate, 1);
+}
+
+#[test]
+fn fix_b_beam_send_failure_is_classified_in_counters() {
+    use nuron_core::telemetry::{beam_error_label, RuntimeCounters};
+    use std::sync::Arc;
+
+    let counters = Arc::new(RuntimeCounters::new());
+    let h = Harness::new_with_counters(Arc::clone(&counters));
+    h.set_price(150_000_000, 0);
+    common::insert_curve(&h.table, MINT, V_SOL, V_TOK, R_TOK, 0);
+
+    // Every transport send fails with `ExecError::BeamSendFailed`.
+    h.beam_transport().set_fail_all(true);
+    assert_eq!(h.manager.on_tier2_fire(&fire(1)), BuyDecision::Failed);
+
+    let s = counters.snapshot();
+    assert_eq!(s.buys_attempted, 1);
+    assert_eq!(s.buy_failed, 1, "generic Buy failure is still counted");
+    assert_eq!(s.beam_errors, 1);
+    assert_eq!(s.beam_error_send_failed, 1);
+    assert_eq!(s.beam_error_not_wired, 0);
+    assert_eq!(s.beam_error_payload, 0);
+    assert_eq!(s.beam_error_other, 0);
+    assert_eq!(beam_error_label(s.last_beam_error), "send_failed");
+    // The client and the transport both report the failed packet.
+    assert_eq!(h.manager.beam().packets_failed(), 1);
+    assert_eq!(h.manager.beam().packets_sent(), 0);
+    assert_eq!(h.beam_transport().packets_failed.load(std::sync::atomic::Ordering::Relaxed), 1);
 }

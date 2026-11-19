@@ -360,6 +360,153 @@ fn validate_wire(wire: &[u8]) -> Result<(), ExecError> {
     Ok(())
 }
 
+/// Non-blocking parallel mainnet JSON-RPC `sendTransaction` backup lane.
+///
+/// The Solami Beam SDK's `client.beam()` opens a unidirectional QUIC stream,
+/// writes the transaction bytes, and calls `finish()` **without a server ACK**:
+/// a silently dropped stream still looks like a successful send. To guarantee
+/// the exact same signed wire still reaches a leader, [`LiveSolamiBeamTransport`]
+/// fires a second copy through this lane with
+/// `sendTransaction(encoding: base64, skipPreflight: true, maxRetries: 0)`.
+///
+/// # Hot-path invariant
+///
+/// [`Self::dispatch`] only clones the wire and performs a non-blocking
+/// `try_send` onto a bounded channel; all Base58/Base64 formatting and HTTP I/O
+/// happens on a dedicated `nuron-rpc-backup` thread. Shard cores 1–4 never block
+/// on a JSON-RPC response.
+pub struct RpcBackupLane {
+    url: String,
+    sender: Option<crossbeam_channel::Sender<Vec<u8>>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    dispatched: Arc<AtomicU64>,
+    failed: Arc<AtomicU64>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl std::fmt::Debug for RpcBackupLane {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RpcBackupLane")
+            .field("url", &"<redacted>")
+            .field("dispatched", &self.dispatched())
+            .field("failed", &self.failed())
+            .field("dropped", &self.dropped())
+            .finish()
+    }
+}
+
+impl RpcBackupLane {
+    /// Construct the lane and spawn its dedicated worker thread.
+    ///
+    /// Fails closed with [`ExecError::InvalidEndpoint`] for a non-HTTP(S) URL.
+    pub fn new(url: impl Into<String>) -> Result<Self, ExecError> {
+        let url = url.into();
+        let trimmed = url.trim();
+        if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+            return Err(ExecError::InvalidEndpoint);
+        }
+        let url = trimmed.to_string();
+        let (sender, receiver) = crossbeam_channel::bounded::<Vec<u8>>(1024);
+        let dispatched = Arc::new(AtomicU64::new(0));
+        let failed = Arc::new(AtomicU64::new(0));
+        let worker_dispatched = Arc::clone(&dispatched);
+        let worker_failed = Arc::clone(&failed);
+        let worker_url = url.clone();
+        let worker = std::thread::Builder::new()
+            .name("nuron-rpc-backup".into())
+            .spawn(move || {
+                // `reqwest` is built with `rustls-tls-no-provider`; install the
+                // ring provider on this worker thread (idempotent).
+                let _ = rustls::crypto::ring::default_provider().install_default();
+                let Ok(client) = reqwest::blocking::Client::builder()
+                    .timeout(Duration::from_secs(5))
+                    .build()
+                else {
+                    return;
+                };
+                use base64::Engine as _;
+                while let Ok(wire) = receiver.recv() {
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(&wire);
+                    let body = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "sendTransaction",
+                        "params": [encoded, {
+                            "encoding": "base64",
+                            "skipPreflight": true,
+                            "maxRetries": 0
+                        }]
+                    });
+                    match client.post(&worker_url).json(&body).send() {
+                        Ok(resp) if resp.status().is_success() => {
+                            worker_dispatched.fetch_add(1, Ordering::Relaxed);
+                        }
+                        _ => {
+                            worker_failed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            })
+            .map_err(ExecError::Io)?;
+        Ok(Self {
+            url,
+            sender: Some(sender),
+            worker: Some(worker),
+            dispatched,
+            failed,
+            dropped: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    /// The configured RPC endpoint (never a secret-bearing log line).
+    #[inline]
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Enqueue a signed wire for background RPC dispatch. Never blocks; drops
+    /// (and counts) the packet if the bounded queue is full.
+    #[inline]
+    pub fn dispatch(&self, wire: &[u8]) {
+        let sent = self
+            .sender
+            .as_ref()
+            .is_some_and(|tx| tx.try_send(wire.to_vec()).is_ok());
+        if !sent {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Number of RPC `sendTransaction` calls that returned HTTP success.
+    #[inline]
+    pub fn dispatched(&self) -> u64 {
+        self.dispatched.load(Ordering::Relaxed)
+    }
+
+    /// Number of failed RPC attempts.
+    #[inline]
+    pub fn failed(&self) -> u64 {
+        self.failed.load(Ordering::Relaxed)
+    }
+
+    /// Number of packets dropped because the bounded queue was full.
+    #[inline]
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for RpcBackupLane {
+    fn drop(&mut self) {
+        // Close the channel first so the worker drains queued wires and exits,
+        // then join to guarantee a clean flush at shutdown.
+        self.sender.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 /// A live Solami Beam transport handle for one of the supported regions
 /// (`fra`, `ams`, `nyc`, `global`).
 ///
@@ -385,6 +532,8 @@ pub struct LiveSolamiBeamTransport {
     packets_sent: AtomicU64,
     packets_failed: AtomicU64,
     live: Option<LiveBeamSession>,
+    /// Optional parallel mainnet JSON-RPC `sendTransaction` backup lane.
+    rpc_backup: Option<Arc<RpcBackupLane>>,
 }
 
 impl std::fmt::Debug for LiveSolamiBeamTransport {
@@ -397,6 +546,8 @@ impl std::fmt::Debug for LiveSolamiBeamTransport {
             .field("connected", &self.is_connected())
             .field("packets_sent", &self.packets_sent())
             .field("packets_failed", &self.packets_failed())
+            // Never render the RPC URL: it may embed an API key.
+            .field("rpc_backup_enabled", &self.rpc_backup.is_some())
             .finish()
     }
 }
@@ -432,7 +583,27 @@ impl LiveSolamiBeamTransport {
             packets_sent: AtomicU64::new(0),
             packets_failed: AtomicU64::new(0),
             live: None,
+            rpc_backup: None,
         })
+    }
+
+    /// Attach (or replace) the parallel mainnet JSON-RPC `sendTransaction`
+    /// backup lane. Invalid URLs are ignored (the Beam path still works).
+    pub fn with_rpc_backup_url(mut self, url: impl Into<String>) -> Self {
+        self.rpc_backup = RpcBackupLane::new(url).ok().map(Arc::new);
+        self
+    }
+
+    /// Attach a pre-built backup lane.
+    pub fn with_rpc_backup_lane(mut self, lane: Arc<RpcBackupLane>) -> Self {
+        self.rpc_backup = Some(lane);
+        self
+    }
+
+    /// The attached RPC backup lane, if any.
+    #[inline]
+    pub fn rpc_backup(&self) -> Option<&Arc<RpcBackupLane>> {
+        self.rpc_backup.as_ref()
     }
 
     /// Convenience constructor pinned to [`Region::Fra`] and
@@ -453,7 +624,13 @@ impl LiveSolamiBeamTransport {
         let api_key = network
             .resolve_solami_api_key()
             .map_err(|_| ExecError::BeamKeyMissing)?;
-        Self::new(region, &network.solami_beam_endpoint, api_key)
+        let transport = Self::new(region, &network.solami_beam_endpoint, api_key)?;
+        // Auto-enable the parallel RPC backup lane from config/env so every
+        // `from_config` caller gets it without extra wiring.
+        Ok(match network.resolve_rpc_http_url() {
+            Some(url) => transport.with_rpc_backup_url(url),
+            None => transport,
+        })
     }
 
     /// Load `dotenv_path` (without overriding already-set non-empty process
@@ -519,6 +696,7 @@ impl LiveSolamiBeamTransport {
                 client: Arc::new(client),
                 runtime,
             }),
+            rpc_backup: self.rpc_backup.clone(),
         })
     }
 
@@ -653,6 +831,15 @@ impl BeamTransport for LiveSolamiBeamTransport {
                 return Err(ExecError::BeamSendFailed);
             }
         };
+
+        // Fire the exact same signed wire through the parallel mainnet RPC
+        // `sendTransaction` backup lane. This is a non-blocking `try_send`; the
+        // HTTP request happens on the `nuron-rpc-backup` thread, so shard cores
+        // 1–4 never wait on JSON-RPC. Solana dedupes identical signatures, so
+        // a Beam + RPC race is safe.
+        if let Some(lane) = &self.rpc_backup {
+            lane.dispatch(&request.wire);
+        }
 
         let client = Arc::clone(&session.client);
         let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<bool>(1);
@@ -947,6 +1134,7 @@ mod tests {
             solami_api_key_env: "SOLAMI_SWQOS_KEY".to_string(),
             region: FRA_REGION_TAG.to_string(),
             commitment: "processed".to_string(),
+            rpc_http_url: None,
         }
     }
 
@@ -1119,6 +1307,17 @@ mod tests {
         assert!(dbg.contains("<redacted>"));
         assert!(dbg.contains(FRA_BEAM_ENDPOINT));
         assert!(dbg.contains("Fra"));
+    }
+
+    #[test]
+    fn live_transport_debug_redacts_rpc_backup_url() {
+        let live = LiveSolamiBeamTransport::fra("k")
+            .unwrap()
+            .with_rpc_backup_url("https://mainnet.example/v2/secret-rpc-key");
+        assert!(live.rpc_backup().is_some());
+        let dbg = format!("{live:?}");
+        assert!(!dbg.contains("secret-rpc-key"), "rpc key leaked: {dbg}");
+        assert!(dbg.contains("rpc_backup_enabled: true"));
     }
 
     #[test]

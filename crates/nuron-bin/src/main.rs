@@ -14,12 +14,14 @@ use nuron_bin::{
     parse_cli_args, replay_bench::ReplayBenchmarkRunner, validate_startup_mode, CliArgs,
     CliCommand, NuronRuntime, RunMode, RuntimeExecutionReport,
 };
+use nuron_bin::sol_usd_refresh::SolanaRpcSolUsdPriceSource;
 use nuron_core::config::{load_dotenv_file, NuronConfig};
 use nuron_exec::beam_client::LiveSolamiBeamTransport;
 use nuron_exec::tip_rotator::TipRotator;
 use nuron_exec::wallet::load_wallet_signer_from_config;
 use nuron_exec::ExecError;
 use nuron_ingest::alchemy_stream::LiveYellowstoneTransport;
+use nuron_state::oracle_refresher::SolUsdOracleRefresherConfig;
 
 /// Deterministic virtual-fill signer seed used when `--shadow` runs without a
 /// configured wallet secret (shadow mode never signs a live transaction).
@@ -61,6 +63,22 @@ fn run_cli(cli: CliArgs) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    // Fix A: build the Core-5 SOL/USD JSON-RPC refresher *outside* the async
+    // runtime. `reqwest::blocking` spins up its own runtime on a helper thread
+    // and panics if constructed from within an async context.
+    // Failing to construct the HTTP client only downgrades to gRPC-only Pyth
+    // updates; it never aborts the run and never touches shard cores 1–4.
+    let sol_usd_refresh: Option<Arc<dyn nuron_state::oracle_refresher::SolUsdPriceRefreshSource>> =
+        match SolanaRpcSolUsdPriceSource::new() {
+            Some(source) => Some(Arc::new(source)),
+            None => {
+                eprintln!(
+                    "warning: SOL/USD JSON-RPC refresher unavailable; relying on gRPC Pyth account updates only"
+                );
+                None
+            }
+        };
+
     // Live stream modes run on a multi-threaded Tokio runtime.
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -72,7 +90,11 @@ fn run_cli(cli: CliArgs) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    runtime.block_on(run_stream_mode(cli))
+    let result = runtime.block_on(run_stream_mode(cli, sol_usd_refresh.clone()));
+    // Keep the refresher alive until the async runtime has fully unwound, then
+    // drop its blocking HTTP client in this (synchronous) context.
+    drop(sol_usd_refresh);
+    result
 }
 
 /// Install a background task that turns `SIGINT` / `SIGTERM` into a clean
@@ -104,13 +126,21 @@ fn spawn_signal_handler(shutdown: Arc<AtomicBool>) {
 }
 
 /// Print the concise execution summary (secret-free).
+///
+/// Includes the Fix A/Fix B oracle-freshness and live-entry rejection counters
+/// so a shutdown summary answers "did we buy, and if not, why?" without needing
+/// the 30 s heartbeat history.
 fn print_summary(report: &RuntimeExecutionReport) {
     let snap = &report.telemetry_snapshot;
     println!(
         "summary: frames_received={} last_processed_slot={} final_slot={} \
          buys_dispatched={} sells_dispatched={} positions_closed={} reconnects={} \
          clock_updates={} dropped_full_events={} parsed_events={} routed_events={} \
-         valid_blockhash={} parsed_by_shard={:?} routed_by_shard={:?}",
+         valid_blockhash={} parsed_by_shard={:?} routed_by_shard={:?} \
+         oracle_price_usd={} oracle_age_slots={} armed_count={} buys_attempted={} \
+         packets_sent={} packets_failed={} reject_oracle_stale={} reject_blockhash={} \
+         reject_filter={} beam_errors={} beam_err_not_wired={} beam_err_send_failed={} \
+         beam_err_payload={} beam_err_other={} last_beam_error={}",
         report.frames_received,
         report.last_processed_slot,
         report.final_slot,
@@ -125,10 +155,28 @@ fn print_summary(report: &RuntimeExecutionReport) {
         snap.has_valid_blockhash,
         snap.parsed_by_shard,
         snap.routed_by_shard,
+        nuron_bin::format_micro_usd(snap.oracle_price_micro_usd),
+        snap.oracle_age_slots,
+        snap.armed_count,
+        snap.buys_attempted,
+        snap.packets_sent,
+        snap.packets_failed,
+        snap.reject_oracle_stale,
+        snap.reject_blockhash,
+        snap.reject_filter,
+        snap.beam_errors,
+        snap.beam_error_not_wired,
+        snap.beam_error_send_failed,
+        snap.beam_error_payload,
+        snap.beam_error_other,
+        snap.last_beam_error,
     );
 }
 
-async fn run_stream_mode(cli: CliArgs) -> ExitCode {
+async fn run_stream_mode(
+    cli: CliArgs,
+    sol_usd_refresh: Option<Arc<dyn nuron_state::oracle_refresher::SolUsdPriceRefreshSource>>,
+) -> ExitCode {
     // Auto-load `.env` from the working directory or workspace root without
     // overwriting any already-set environment variables.
     let dotenv_path = resolve_path(Path::new(".env"));
@@ -188,7 +236,7 @@ async fn run_stream_mode(cli: CliArgs) -> ExitCode {
 
     match cli.mode {
         RunMode::Shadow => {
-            let runtime = match NuronRuntime::build(
+            let mut runtime = match NuronRuntime::build(
                 config,
                 RunMode::Shadow,
                 tip_rotator,
@@ -204,6 +252,12 @@ async fn run_stream_mode(cli: CliArgs) -> ExitCode {
             }
             .with_from_slot(cli.from_slot)
             .with_max_slots(cli.max_slots);
+            if let Some(source) = &sol_usd_refresh {
+                runtime = runtime.with_sol_usd_refresh_source(
+                    Arc::clone(source),
+                    SolUsdOracleRefresherConfig::default(),
+                );
+            }
 
             spawn_signal_handler(Arc::clone(&runtime.shutdown));
             eprintln!(
@@ -228,7 +282,7 @@ async fn run_stream_mode(cli: CliArgs) -> ExitCode {
                         return ExitCode::from(1);
                     }
                 };
-            let runtime = match NuronRuntime::build_with_beam_transport(
+            let mut runtime = match NuronRuntime::build_with_beam_transport(
                 config,
                 cli.mode,
                 tip_rotator,
@@ -245,6 +299,12 @@ async fn run_stream_mode(cli: CliArgs) -> ExitCode {
             }
             .with_from_slot(cli.from_slot)
             .with_max_slots(cli.max_slots);
+            if let Some(source) = &sol_usd_refresh {
+                runtime = runtime.with_sol_usd_refresh_source(
+                    Arc::clone(source),
+                    SolUsdOracleRefresherConfig::default(),
+                );
+            }
 
             spawn_signal_handler(Arc::clone(&runtime.shutdown));
             eprintln!(

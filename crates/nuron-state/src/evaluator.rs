@@ -18,6 +18,8 @@ use nuron_core::curve_math::{
 };
 use nuron_core::types::{LifecycleStage, MintPubkey, TokenCurveState};
 
+use nuron_core::telemetry::RuntimeCounters;
+
 use crate::oracle::{LiveSolPriceOracle, OracleThresholdSnapshot};
 use crate::state_table::{CurveArmingMeta, CurveFilterMetrics, TokenStateEntry};
 
@@ -193,6 +195,10 @@ fn net_sol_delta(is_buy: bool, sol_amount: u64) -> i64 {
 pub struct AlphaEvaluator {
     strategy: ResolvedStrategy,
     oracle: Arc<LiveSolPriceOracle>,
+    /// Optional cross-core counters for oracle-stale and hybrid-filter
+    /// rejections (Fix B). `None` in pure unit tests that do not observe
+    /// telemetry.
+    counters: Option<Arc<RuntimeCounters>>,
 }
 
 impl AlphaEvaluator {
@@ -201,6 +207,30 @@ impl AlphaEvaluator {
         Self {
             strategy: ResolvedStrategy::from_config(strategy),
             oracle,
+            counters: None,
+        }
+    }
+
+    /// Attach the shared runtime counters so oracle-stale and hybrid-filter
+    /// rejections are exposed on the Core-5 heartbeat and shutdown summary.
+    pub fn with_runtime_counters(mut self, counters: Arc<RuntimeCounters>) -> Self {
+        self.counters = Some(counters);
+        self
+    }
+
+    /// Record one `OracleStale` evaluation (no-op without counters).
+    #[inline]
+    fn record_oracle_stale(&self) {
+        if let Some(c) = &self.counters {
+            c.record_reject(nuron_core::telemetry::BuyRejectReason::OracleStale);
+        }
+    }
+
+    /// Record one hybrid-filter rejection (no-op without counters).
+    #[inline]
+    fn record_filter_reject(&self) {
+        if let Some(c) = &self.counters {
+            c.record_filter_reject();
         }
     }
 
@@ -449,6 +479,7 @@ impl AlphaEvaluator {
         match curve.stage {
             LifecycleStage::Monitoring => {
                 let Some(snap) = self.oracle.snapshot(slot) else {
+                    self.record_oracle_stale();
                     return EvaluationOutcome::OracleStale;
                 };
                 // F-01 / CC-09: fail-closed creator guard — never arm or fire
@@ -478,10 +509,12 @@ impl AlphaEvaluator {
                         is_mayhem_mode: meta.is_mayhem_mode,
                     };
                 }
+                self.record_filter_reject();
                 EvaluationOutcome::NoAction
             }
             LifecycleStage::Armed => {
                 let Some(snap) = self.oracle.snapshot(slot) else {
+                    self.record_oracle_stale();
                     return EvaluationOutcome::OracleStale;
                 };
                 // F-01 / CC-09: fail-closed creator guard (also guards the
@@ -506,6 +539,7 @@ impl AlphaEvaluator {
                         is_mayhem_mode: meta.is_mayhem_mode,
                     };
                 }
+                self.record_filter_reject();
                 EvaluationOutcome::NoAction
             }
             _ => EvaluationOutcome::NoAction,
@@ -867,5 +901,155 @@ max_hold_slots = 45
         assert_eq!(m.short_window_start_slot, 123);
         assert_eq!(m.last_eval_slot, 0, "never fired yet (F-09 latch)");
         assert_eq!(m.cumulative_volume_lamports, 0);
+    }
+}
+
+#[cfg(test)]
+mod fix_b_counter_tests {
+    use super::*;
+    use crate::oracle::{usd_to_micro_usd, LiveSolPriceOracle};
+
+    fn strategy() -> nuron_core::config::StrategyConfig {
+        nuron_core::config::NuronConfig::from_toml_str(
+            r#"
+[network]
+alchemy_grpc_url = "https://x"
+alchemy_x_token_env = "A"
+solami_beam_endpoint = "quic://x"
+solami_api_key_env = "S"
+commitment = "processed"
+[threading]
+tokio_io_cores = [0]
+shard_worker_cores = [1]
+telemetry_core = 2
+sweeper_core = 3
+channel_capacity_per_shard = 16
+[state]
+max_token_capacity = 1024
+dashmap_shards = 8
+ttl_eviction_slots = 150
+sweeper_interval_slots = 50
+[strategy]
+arm_min_virtual_sol_lamports = 32000000000
+arm_min_unique_buyers = 4
+fire_min_net_sol_inflow_lamports = 8500000000
+fire_max_slot_window = 3
+fire_min_unique_buyers = 9
+abort_on_creator_sell = true
+[execution]
+single_slot_strict = true
+buy_amount_lamports = 100000000
+max_slippage_bps = 400
+compute_unit_limit_buy = 72000
+compute_unit_limit_sell = 54000
+priority_fee_micro_lamports = 25000
+beam_tip_lamports = 1000000
+take_profit_bps = 2500
+stop_loss_bps = 1000
+max_hold_slots = 45
+"#,
+        )
+        .unwrap()
+        .strategy
+    }
+
+    fn uninit_oracle() -> Arc<LiveSolPriceOracle> {
+        Arc::new(LiveSolPriceOracle::new(
+            usd_to_micro_usd(1000.0),
+            usd_to_micro_usd(20000.0),
+            usd_to_micro_usd(1000.0),
+            150,
+        ))
+    }
+
+    #[test]
+    fn evaluator_counts_oracle_stale_and_filter_rejections() {
+        let counters = Arc::new(RuntimeCounters::new());
+        let ev = AlphaEvaluator::new(&strategy(), uninit_oracle())
+            .with_runtime_counters(Arc::clone(&counters));
+        let mut entry = TokenStateEntry::new_genesis(0);
+        let outcome = ev.evaluate_trade(
+            [1u8; 32],
+            &mut entry,
+            &[0x11u8; 32],
+            true,
+            1_000_000_000,
+            31_000_000_000,
+            1_073_000_000_000_000,
+            793_100_000_000_000,
+            false,
+            1,
+        );
+        assert_eq!(outcome, EvaluationOutcome::OracleStale);
+        let s = counters.snapshot();
+        assert_eq!(s.reject_oracle_stale, 1);
+        assert_eq!(s.reject_filter, 0);
+
+        // A one-slot update becomes stale at slot 152 (max staleness 150).
+        let o = uninit_oracle();
+        o.update_price_micro_usd(150_000_000, 1);
+        let ev = AlphaEvaluator::new(&strategy(), o)
+            .with_runtime_counters(Arc::clone(&counters));
+        let mut entry = TokenStateEntry::new_genesis(0);
+        let outcome = ev.evaluate_trade(
+            [2u8; 32],
+            &mut entry,
+            &[0x11u8; 32],
+            true,
+            1_000_000_000,
+            31_000_000_000,
+            1_073_000_000_000_000,
+            793_100_000_000_000,
+            false,
+            152,
+        );
+        assert_eq!(outcome, EvaluationOutcome::OracleStale);
+        assert_eq!(counters.snapshot().reject_oracle_stale, 2);
+    }
+
+    #[test]
+    fn evaluator_counts_hybrid_filter_rejections_only_when_oracle_fresh() {
+        let counters = Arc::new(RuntimeCounters::new());
+        let o = uninit_oracle();
+        o.update_price_micro_usd(150_000_000, 0);
+        let ev = AlphaEvaluator::new(&strategy(), o)
+            .with_runtime_counters(Arc::clone(&counters));
+
+        // Below the 32 SOL arm floor -> Tier-1 criteria reject (filter).
+        let mut entry = TokenStateEntry::new_genesis(0);
+        let outcome = ev.evaluate_trade(
+            [3u8; 32],
+            &mut entry,
+            &[0x11u8; 32],
+            true,
+            1_000_000_000,
+            31_000_000_000,
+            1_073_000_000_000_000,
+            793_100_000_000_000,
+            false,
+            1,
+        );
+        assert_eq!(outcome, EvaluationOutcome::NoAction);
+        assert_eq!(counters.snapshot().reject_filter, 1);
+        assert_eq!(counters.snapshot().reject_oracle_stale, 0);
+
+        // Advancing past the oracle staleness window counts staleness instead.
+        let mut entry = TokenStateEntry::new_genesis(0);
+        let outcome = ev.evaluate_trade(
+            [4u8; 32],
+            &mut entry,
+            &[0x11u8; 32],
+            true,
+            1_000_000_000,
+            31_000_000_000,
+            1_073_000_000_000_000,
+            793_100_000_000_000,
+            false,
+            200,
+        );
+        assert_eq!(outcome, EvaluationOutcome::OracleStale);
+        let s = counters.snapshot();
+        assert_eq!(s.reject_filter, 1, "stale oracle must not count as filter");
+        assert_eq!(s.reject_oracle_stale, 1);
     }
 }

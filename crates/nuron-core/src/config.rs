@@ -63,7 +63,17 @@ pub struct NetworkConfig {
     #[serde(default = "default_solami_region")]
     pub region: String,
     pub commitment: String,
+    /// Optional explicit Solana JSON-RPC HTTP endpoint used for the parallel
+    /// `sendTransaction` backup lane. When `None`, [`NetworkConfig::resolve_rpc_http_url`]
+    /// falls back to `ALCHEMY_SOLANA_RPC_URL` / `SOLANA_RPC_URL` / `RPC_URL`,
+    /// and finally derives an Alchemy mainnet endpoint from `ALCHEMY_GRPC_KEY`.
+    #[serde(default)]
+    pub rpc_http_url: Option<String>,
 }
+
+/// Environment variables that may carry an explicit Solana JSON-RPC HTTP URL
+/// for the parallel `sendTransaction` backup lane, in resolution order.
+pub const RPC_HTTP_URL_ENV_NAMES: &[&str] = &["ALCHEMY_SOLANA_RPC_URL", "SOLANA_RPC_URL", "RPC_URL"];
 
 fn default_solami_region() -> String {
     DEFAULT_SOLAMI_REGION.to_string()
@@ -635,15 +645,61 @@ impl NetworkConfig {
     pub fn resolve_solami_api_key(&self) -> Result<String, ConfigError> {
         let primary = self.solami_api_key_env.as_str();
         if SOLAMI_API_KEY_ENV_NAMES.contains(&primary) {
-            let fallbacks: Vec<&str> = SOLAMI_API_KEY_ENV_NAMES
-                .iter()
-                .copied()
-                .filter(|name| *name != primary)
-                .collect();
-            resolve_env_var_with_fallbacks(primary, &fallbacks)
+            let mut candidates: Vec<&str> = vec![primary];
+            candidates.extend(
+                SOLAMI_API_KEY_ENV_NAMES
+                    .iter()
+                    .copied()
+                    .filter(|name| *name != primary),
+            );
+            // Prefer a registered, self-consistent 64-byte Ed25519 keypair over
+            // a bare 32-byte seed: the deployed Solami Beam endpoint accepts the
+            // QUIC handshake for any key but silently drops transactions from an
+            // unregistered identity. `SOLAMI_BEAM_PUBLIC_KEY` (a 64-byte
+            // keypair blob) is the registered credential in the deployed
+            // environment, while `SOLAMI_BEAM_PRIVATE_KEY` is an unrelated seed.
+            for name in &candidates {
+                if let Ok(value) = resolve_env_var(name) {
+                    if is_self_consistent_keypair(&value) {
+                        return Ok(value);
+                    }
+                }
+            }
+            resolve_env_var_with_fallbacks(primary, &candidates[1..])
         } else {
             resolve_env_var(primary)
         }
+    }
+
+    /// Resolve the Solana JSON-RPC HTTP endpoint used by the parallel
+    /// `sendTransaction(skipPreflight: true, maxRetries: 0)` backup lane.
+    ///
+    /// Order: an explicit [`NetworkConfig::rpc_http_url`], then
+    /// [`RPC_HTTP_URL_ENV_NAMES`] (`ALCHEMY_SOLANA_RPC_URL`,
+    /// `SOLANA_RPC_URL`, `RPC_URL`), then an Alchemy mainnet endpoint derived
+    /// from `ALCHEMY_GRPC_KEY`. Returns `None` when no endpoint is configured;
+    /// the backup lane is then disabled and Beam remains the only send path.
+    pub fn resolve_rpc_http_url(&self) -> Option<String> {
+        if let Some(url) = self
+            .rpc_http_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            return Some(url.to_string());
+        }
+        for name in RPC_HTTP_URL_ENV_NAMES {
+            if let Ok(url) = resolve_env_var(name) {
+                return Some(url.trim().to_string());
+            }
+        }
+        if let Ok(key) = resolve_env_var("ALCHEMY_GRPC_KEY") {
+            return Some(format!(
+                "https://solana-mainnet.g.alchemy.com/v2/{}",
+                key.trim()
+            ));
+        }
+        None
     }
 
     /// Resolve the Solami Beam API key after loading a `.env` file.
@@ -700,6 +756,34 @@ fn resolve_env_var_with_fallbacks(
         }
     }
     Err(ConfigError::EnvVar(primary.to_string()))
+}
+
+/// Whether `raw` decodes (Base58 or JSON byte array) to a **self-consistent**
+/// 64-byte Solana/Ed25519 keypair: the first 32 bytes are a seed whose derived
+/// public key equals the trailing 32 bytes.
+///
+/// A bare 32-byte seed is not a self-consistent keypair blob, so it never wins
+/// the credential preference in [`NetworkConfig::resolve_solami_api_key`].
+fn is_self_consistent_keypair(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bytes = if trimmed.starts_with('[') {
+        serde_json::from_str::<Vec<u8>>(trimmed).ok()
+    } else {
+        bs58::decode(trimmed).into_vec().ok()
+    };
+    let Some(bytes) = bytes else {
+        return false;
+    };
+    if bytes.len() != 64 {
+        return false;
+    }
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(&bytes[..32]);
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    signing_key.verifying_key().to_bytes()[..] == bytes[32..64]
 }
 
 /// Parse a `.env` text payload (`KEY=VALUE` lines, `#` comments, optional
@@ -768,6 +852,15 @@ pub fn resolve_solami_api_key_from_env_or_dotenv(
         None => {
             load_dotenv_file(Path::new(".env"));
             load_dotenv_file(Path::new("../.env"));
+        }
+    }
+    // Prefer a self-consistent 64-byte keypair across every canonical name
+    // (the registered Solami identity) over a bare 32-byte seed.
+    for name in SOLAMI_API_KEY_ENV_NAMES {
+        if let Ok(value) = resolve_env_var(name) {
+            if is_self_consistent_keypair(&value) {
+                return Ok(value);
+            }
         }
     }
     resolve_env_var_with_fallbacks(SOLAMI_API_KEY_ENV_NAMES[0], &SOLAMI_API_KEY_ENV_NAMES[1..])
@@ -1124,6 +1217,7 @@ max_hold_slots = 45
             solami_api_key_env: "NURON_TEST_SOLAMI_KEY".to_string(),
             region: "fra".to_string(),
             commitment: "processed".to_string(),
+            rpc_http_url: None,
         }
     }
 
@@ -1135,6 +1229,7 @@ max_hold_slots = 45
             solami_api_key_env: name.to_string(),
             region: DEFAULT_SOLAMI_REGION.to_string(),
             commitment: "processed".to_string(),
+            rpc_http_url: None,
         }
     }
 
@@ -1245,6 +1340,7 @@ max_hold_slots = 45
             solami_api_key_env: "SOLAMI_SWQOS_KEY".to_string(),
             region: "fra".to_string(),
             commitment: "processed".to_string(),
+            rpc_http_url: None,
         };
         assert_eq!(net.resolve_alchemy_x_token().unwrap(), "alias_alchemy");
         assert_eq!(net.resolve_solami_api_key().unwrap(), "alias_solami");
@@ -1394,6 +1490,80 @@ max_hold_slots = 45
         ));
 
         restore_solami_env(&saved);
+    }
+
+    #[test]
+    fn solami_api_key_prefers_self_consistent_64_byte_keypair() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let saved = clear_solami_env();
+        let net = network_with_api_key_env("SOLAMI_SWQOS_KEY");
+
+        // Registered 64-byte keypair blob (seed || pubkey) vs an unrelated
+        // 32-byte seed: the keypair must win even though the seed appears
+        // earlier in the canonical fallback order.
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let mut blob = [0u8; 64];
+        blob[..32].copy_from_slice(&[7u8; 32]);
+        blob[32..].copy_from_slice(&signing_key.verifying_key().to_bytes());
+        let keypair_b58 = bs58::encode(blob).into_string();
+        let seed_b58 = bs58::encode([9u8; 32]).into_string();
+
+        std::env::set_var("SOLAMI_BEAM_PRIVATE_KEY", &seed_b58);
+        std::env::set_var("SOLAMI_BEAM_PUBLIC_KEY", &keypair_b58);
+        assert_eq!(net.resolve_solami_api_key().unwrap(), keypair_b58);
+
+        // Even when the seed name is the configured primary, the valid keypair
+        // still wins.
+        let net_seed_primary = network_with_api_key_env("SOLAMI_BEAM_PRIVATE_KEY");
+        assert_eq!(net_seed_primary.resolve_solami_api_key().unwrap(), keypair_b58);
+
+        // With only a bare seed present, the legacy fallback still returns it.
+        std::env::remove_var("SOLAMI_BEAM_PUBLIC_KEY");
+        assert_eq!(net.resolve_solami_api_key().unwrap(), seed_b58);
+
+        restore_solami_env(&saved);
+    }
+
+    #[test]
+    fn rpc_http_url_resolution_prefers_explicit_then_env_then_alchemy_key() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let mut names: Vec<&str> = RPC_HTTP_URL_ENV_NAMES.to_vec();
+        names.push("ALCHEMY_GRPC_KEY");
+        let saved: Vec<(&str, Option<String>)> =
+            names.iter().map(|n| (*n, std::env::var(n).ok())).collect();
+        for name in &names {
+            std::env::remove_var(name);
+        }
+
+        let mut net = test_network_config();
+        assert_eq!(net.resolve_rpc_http_url(), None);
+
+        net.rpc_http_url = Some("https://explicit.example/rpc".to_string());
+        assert_eq!(
+            net.resolve_rpc_http_url().as_deref(),
+            Some("https://explicit.example/rpc")
+        );
+
+        net.rpc_http_url = None;
+        std::env::set_var("SOLANA_RPC_URL", "https://env.example/rpc");
+        assert_eq!(
+            net.resolve_rpc_http_url().as_deref(),
+            Some("https://env.example/rpc")
+        );
+
+        std::env::remove_var("SOLANA_RPC_URL");
+        std::env::set_var("ALCHEMY_GRPC_KEY", "test-key");
+        assert_eq!(
+            net.resolve_rpc_http_url().as_deref(),
+            Some("https://solana-mainnet.g.alchemy.com/v2/test-key")
+        );
+
+        for (name, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
     }
 
     #[test]

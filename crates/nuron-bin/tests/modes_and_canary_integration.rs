@@ -318,19 +318,19 @@ async fn ac65_canary_mode_sizes_001_sol_and_auto_shuts_down_after_one_trade() {
     );
     assert_eq!(report.positions_closed, 1);
 
-    // Inspect the patched `max_sol_cost` in the 802B Buy wire to prove the
+    // Inspect the patched `max_sol_cost` in the 870B Buy wire to prove the
     // canary used `0.01 SOL` (`10,000,000` lamports * 1.04 = `10_400_000`
     // lamports) instead of `$20` (`133,333,333` lamports).
     let wires = rt.position_mgr.beam().transport().recorded();
     assert_eq!(wires.len(), 2);
     let buy_wire = &wires[0].wire;
-    assert_eq!(buy_wire.len(), 802);
+    assert_eq!(buy_wire.len(), 870);
     let expected_max_sol_cost: u64 = 10_400_000;
     assert!(
         buy_wire
             .windows(8)
             .any(|w| w == expected_max_sol_cost.to_le_bytes()),
-        "802B canary Buy wire must encode max_sol_cost = 10_400_000 (0.01 SOL + 4% slippage)"
+        "870B canary Buy wire must encode max_sol_cost = 10_400_000 (0.01 SOL + 4% slippage)"
     );
 }
 

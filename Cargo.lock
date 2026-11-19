@@ -1581,6 +1581,7 @@ dependencies = [
 name = "nuron-bin"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bs58",
  "crossbeam-channel",
  "nuron-armory",
@@ -1588,6 +1589,8 @@ dependencies = [
  "nuron-exec",
  "nuron-ingest",
  "nuron-state",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "solana-message 6.0.0",
@@ -1603,6 +1606,7 @@ dependencies = [
  "arc-swap",
  "bs58",
  "core_affinity",
+ "ed25519-dalek",
  "serde",
  "serde_json",
  "toml",
@@ -1612,6 +1616,7 @@ dependencies = [
 name = "nuron-exec"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bincode",
  "bs58",
  "crossbeam-channel",
@@ -1621,6 +1626,8 @@ dependencies = [
  "nuron-core",
  "nuron-ingest",
  "nuron-state",
+ "reqwest",
+ "rustls",
  "serde_json",
  "solami",
  "solana-keypair 4.0.1",
@@ -2185,7 +2192,9 @@ checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "futures-channel",
  "futures-core",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",

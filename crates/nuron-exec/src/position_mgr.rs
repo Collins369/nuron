@@ -33,7 +33,10 @@ use nuron_core::curve_math::{
     compute_protocol_fee_lamports, quote_buy_exact_sol_in_with_fee,
     quote_sell_exact_tokens_in_with_fee, INITIAL_REAL_TOKEN_RESERVES,
 };
-use nuron_core::telemetry::{LatencyEvent, LatencyStage};
+use nuron_core::telemetry::{
+    BeamErrorKind, BuyRejectReason, DispatchTelemetryRecord, LatencyEvent, LatencyStage,
+    RuntimeCounters,
+};
 use nuron_core::types::{LifecycleStage, MintPubkey};
 use nuron_ingest::router::ShardedEvent;
 use nuron_state::evaluator::{EvaluationOutcome, LEGACY_DEFAULT_CREATOR};
@@ -161,6 +164,8 @@ pub enum BuyDecision {
     },
     /// The live SOL/USD oracle was uninitialized or stale.
     OracleStale,
+    /// No real non-zero chain blockhash was available yet (startup placeholder).
+    BlockhashNotReady,
     /// The single-slot entry gate was not won.
     SlotGateRejected {
         slot: u64,
@@ -264,6 +269,24 @@ fn blockhash_is_valid(recent_blockhash: &[u8; 32]) -> bool {
     *recent_blockhash != [0u8; 32]
 }
 
+/// Classify a Beam dispatch error into the shared counter categories (`Fix B`).
+///
+/// This covers every `BeamTransport::send` failure path (including
+/// `LiveSolamiBeamTransport`), so `print_summary` / the heartbeat expose the
+/// transport error reason, not just an opaque `packets_failed` total.
+#[inline]
+fn beam_error_kind(err: &ExecError) -> BeamErrorKind {
+    match err {
+        ExecError::LiveTransportNotWired => BeamErrorKind::NotWired,
+        ExecError::BeamSendFailed => BeamErrorKind::SendFailed,
+        ExecError::WirePayloadTooLong
+        | ExecError::WirePayloadEmpty
+        | ExecError::InvalidV0Header
+        | ExecError::InvalidBeamOptions => BeamErrorKind::InvalidPayload,
+        _ => BeamErrorKind::Other,
+    }
+}
+
 /// The single-position strategy engine.
 pub struct PositionManager<T: BeamTransport, const N: usize = 4096> {
     signer: WalletSigner,
@@ -317,6 +340,11 @@ pub struct PositionManager<T: BeamTransport, const N: usize = 4096> {
     shutdown_on_max_trades: Option<Arc<AtomicBool>>,
     /// All lifecycle events emitted (for runtime inspection).
     recorded_events: Mutex<Vec<PositionEvent>>,
+    /// Optional cross-core Buy attempt / rejection counters (`Fix B`).
+    counters: Option<Arc<RuntimeCounters>>,
+    /// Optional Core-5 dispatch telemetry sink (base58 formatting happens on
+    /// the telemetry thread, never on shard cores).
+    dispatch_telemetry: Option<crossbeam_channel::Sender<DispatchTelemetryRecord>>,
 }
 
 impl<T: BeamTransport, const N: usize> PositionManager<T, N> {
@@ -368,6 +396,67 @@ impl<T: BeamTransport, const N: usize> PositionManager<T, N> {
             last_dispatch_ts_ns: AtomicU64::new(0),
             shutdown_on_max_trades: None,
             recorded_events: Mutex::new(Vec::new()),
+            counters: None,
+            dispatch_telemetry: None,
+        }
+    }
+
+    /// Attach the Core-5 dispatch telemetry sink. Every successfully dispatched
+    /// Buy/Sell then pushes a fixed-size [`DispatchTelemetryRecord`] with a
+    /// non-blocking `try_send`.
+    pub fn with_dispatch_telemetry(
+        mut self,
+        sender: crossbeam_channel::Sender<DispatchTelemetryRecord>,
+    ) -> Self {
+        self.dispatch_telemetry = Some(sender);
+        self
+    }
+
+    /// Emit one dispatch record if a telemetry sink is attached. Non-blocking;
+    /// a full queue drops the diagnostic sample rather than stalling the shard.
+    #[inline]
+    fn emit_dispatch_telemetry(
+        &self,
+        slot: u64,
+        is_sell: bool,
+        mint: &[u8; 32],
+        wire: &[u8],
+    ) {
+        let Some(sender) = &self.dispatch_telemetry else {
+            return;
+        };
+        if let Some(record) = DispatchTelemetryRecord::from_wire(slot, is_sell, *mint, wire) {
+            let _ = sender.try_send(record);
+        }
+    }
+
+    /// Attach the shared runtime counters (`Fix B`) so every live Buy attempt
+    /// and rejection reason is visible on the Core-5 heartbeat and summary.
+    pub fn with_runtime_counters(mut self, counters: Arc<RuntimeCounters>) -> Self {
+        self.counters = Some(counters);
+        self
+    }
+
+    /// Read the shared runtime counters, if attached.
+    #[inline]
+    pub fn runtime_counters(&self) -> Option<&Arc<RuntimeCounters>> {
+        self.counters.as_ref()
+    }
+
+    /// Tally one rejection reason (no-op when counters are not attached).
+    #[inline]
+    fn tally_reject(&self, reason: BuyRejectReason) {
+        if let Some(c) = &self.counters {
+            c.record_reject(reason);
+        }
+    }
+
+    /// Tally one Beam dispatch error by transport category (no-op without
+    /// counters).
+    #[inline]
+    fn tally_beam_error(&self, err: &ExecError) {
+        if let Some(c) = &self.counters {
+            c.record_beam_error(beam_error_kind(err));
         }
     }
 
@@ -719,9 +808,16 @@ impl<T: BeamTransport, const N: usize> PositionManager<T, N> {
             _ => return BuyDecision::Failed,
         };
 
+        // Fix B: every `Tier2Fire` decision is an attempt, tallied before any
+        // gate so the heartbeat can show attempts vs. dispatched.
+        if let Some(c) = &self.counters {
+            c.record_buy_attempt();
+        }
+
         // ST-04: enforce the max-trades limit before taking any action.
         let limit = self.max_trades_limit.load(Ordering::Acquire);
         if limit > 0 && self.completed_trades_count.load(Ordering::Acquire) >= limit {
+            self.tally_reject(BuyRejectReason::Other);
             return BuyDecision::Failed;
         }
 
@@ -729,7 +825,8 @@ impl<T: BeamTransport, const N: usize> PositionManager<T, N> {
         // still holds the `[0u8; 32]` startup placeholder (no real
         // `blocks_meta` blockhash has arrived yet).
         let Some(recent_blockhash) = self.ready_blockhash() else {
-            return BuyDecision::Failed;
+            self.tally_reject(BuyRejectReason::Blockhash);
+            return BuyDecision::BlockhashNotReady;
         };
 
         // F-02: hold the state lock across the entire entry sequence so
@@ -737,6 +834,7 @@ impl<T: BeamTransport, const N: usize> PositionManager<T, N> {
         // an active position (TOCTOU elimination).
         let mut state = self.lock_state();
         if let Some(active_mint) = active_mint(&state) {
+            self.tally_reject(BuyRejectReason::PositionActive);
             return BuyDecision::PositionAlreadyActive { active_mint };
         }
 
@@ -744,8 +842,14 @@ impl<T: BeamTransport, const N: usize> PositionManager<T, N> {
         // fixed canary lot override when configured.
         let buy_sol_lamports = match self.resolve_buy_sol_lamports(slot) {
             Ok(v) => v,
-            Err(ExecError::OracleStale) => return BuyDecision::OracleStale,
-            Err(_) => return BuyDecision::Failed,
+            Err(ExecError::OracleStale) => {
+                self.tally_reject(BuyRejectReason::OracleStale);
+                return BuyDecision::OracleStale;
+            }
+            Err(_) => {
+                self.tally_reject(BuyRejectReason::Other);
+                return BuyDecision::Failed;
+            }
         };
 
         // Self-heal the armory (arm the token if not already armed).
@@ -755,6 +859,7 @@ impl<T: BeamTransport, const N: usize> PositionManager<T, N> {
                 .arm_token(mint, creator, token_program, is_mayhem_mode, slot)
                 .is_err()
         {
+            self.tally_reject(BuyRejectReason::Other);
             return BuyDecision::Failed;
         }
 
@@ -764,13 +869,17 @@ impl<T: BeamTransport, const N: usize> PositionManager<T, N> {
                 .slot_gate
                 .try_claim_entry_slot_with_blockhash(slot, &recent_blockhash)
         {
+            self.tally_reject(BuyRejectReason::SlotGate);
             return BuyDecision::SlotGateRejected { slot };
         }
 
         // Quote the Buy against current curve reserves.
         let curve = match self.table.get(&mint).map(|e| e.curve) {
             Some(c) => c,
-            None => return BuyDecision::Failed,
+            None => {
+                self.tally_reject(BuyRejectReason::Other);
+                return BuyDecision::Failed;
+            }
         };
         let (tokens_out, max_sol_cost) = quote_buy_exact_sol_in_with_fee(
             buy_sol_lamports,
@@ -781,6 +890,7 @@ impl<T: BeamTransport, const N: usize> PositionManager<T, N> {
             self.pump_fee_bps,
         );
         if tokens_out == 0 || max_sol_cost == 0 {
+            self.tally_reject(BuyRejectReason::Other);
             return BuyDecision::Failed;
         }
         let quoted_sol_cost_lamports = if tokens_out < curve.real_token_reserves {
@@ -791,7 +901,7 @@ impl<T: BeamTransport, const N: usize> PositionManager<T, N> {
                 / (10_000u128 + self.execution.max_slippage_bps as u128)) as u64
         };
 
-        // Patch, sign, and dispatch the 802B Buy over Beam.
+        // Patch, sign, and dispatch the 870B Buy over Beam.
         let tip = *self.tip_rotator.select_tip_account();
         let patch_start = Instant::now();
         let wire = match self.armory.patch_and_sign_buy(
@@ -805,14 +915,20 @@ impl<T: BeamTransport, const N: usize> PositionManager<T, N> {
             &self.signer,
         ) {
             Ok(w) => w,
-            Err(_) => return BuyDecision::Failed,
+            Err(_) => {
+                self.tally_reject(BuyRejectReason::Other);
+                return BuyDecision::Failed;
+            }
         };
         self.record_armory_patch(slot, patch_start);
-        if self.beam.dispatch(wire.as_slice(), slot).is_err() {
+        if let Err(e) = self.beam.dispatch(wire.as_slice(), slot) {
+            self.tally_beam_error(&e);
+            self.tally_reject(BuyRejectReason::Other);
             return BuyDecision::Failed;
         }
         self.last_dispatch_ts_ns.store(now_ns(), Ordering::Release);
         self.buys_dispatched_count.fetch_add(1, Ordering::Relaxed);
+        self.emit_dispatch_telemetry(slot, false, &mint, wire.as_slice());
 
         // Transition the curve stage and the active position.
         self.table.set_stage(&mint, LifecycleStage::InFlightBuy);
@@ -1254,10 +1370,17 @@ impl<T: BeamTransport, const N: usize> PositionManager<T, N> {
         ) {
             Ok(wire) => {
                 self.record_armory_patch(slot, patch_start);
-                let dispatched = self.beam.dispatch(wire.as_slice(), slot).is_ok();
+                let dispatched = match self.beam.dispatch(wire.as_slice(), slot) {
+                    Ok(_) => true,
+                    Err(e) => {
+                        self.tally_beam_error(&e);
+                        false
+                    }
+                };
                 if dispatched {
                     self.last_dispatch_ts_ns.store(now_ns(), Ordering::Release);
                     self.sells_dispatched_count.fetch_add(1, Ordering::Relaxed);
+                    self.emit_dispatch_telemetry(slot, true, &sell.mint, wire.as_slice());
                 }
                 dispatched
             }
@@ -1401,10 +1524,17 @@ impl<T: BeamTransport, const N: usize> PositionManager<T, N> {
         ) {
             Ok(wire) => {
                 self.record_armory_patch(slot, patch_start);
-                let dispatched = self.beam.dispatch(wire.as_slice(), slot).is_ok();
+                let dispatched = match self.beam.dispatch(wire.as_slice(), slot) {
+                    Ok(_) => true,
+                    Err(e) => {
+                        self.tally_beam_error(&e);
+                        false
+                    }
+                };
                 if dispatched {
                     self.last_dispatch_ts_ns.store(now_ns(), Ordering::Release);
                     self.sells_dispatched_count.fetch_add(1, Ordering::Relaxed);
+                    self.emit_dispatch_telemetry(slot, true, &pending.mint, wire.as_slice());
                 }
                 dispatched
             }
@@ -1614,10 +1744,17 @@ impl<T: BeamTransport, const N: usize> PositionManager<T, N> {
         ) {
             Ok(wire) => {
                 self.record_armory_patch(slot, patch_start);
-                let dispatched = self.beam.dispatch(wire.as_slice(), slot).is_ok();
+                let dispatched = match self.beam.dispatch(wire.as_slice(), slot) {
+                    Ok(_) => true,
+                    Err(e) => {
+                        self.tally_beam_error(&e);
+                        false
+                    }
+                };
                 if dispatched {
                     self.last_dispatch_ts_ns.store(now_ns(), Ordering::Release);
                     self.sells_dispatched_count.fetch_add(1, Ordering::Relaxed);
+                    self.emit_dispatch_telemetry(slot, true, &mint, wire.as_slice());
                 }
                 dispatched
             }
@@ -2142,5 +2279,29 @@ mod canary_sizing_tests {
         assert_eq!(clamp_canary_lamports(MAX_CANARY_LAMPORTS), MAX_CANARY_LAMPORTS);
         assert_eq!(clamp_canary_lamports(MAX_CANARY_LAMPORTS + 1), MAX_CANARY_LAMPORTS);
         assert_eq!(clamp_canary_lamports(u64::MAX), MAX_CANARY_LAMPORTS);
+    }
+
+    #[test]
+    fn beam_errors_are_classified_for_every_transport_path() {
+        assert_eq!(
+            beam_error_kind(&ExecError::LiveTransportNotWired),
+            BeamErrorKind::NotWired
+        );
+        assert_eq!(
+            beam_error_kind(&ExecError::BeamSendFailed),
+            BeamErrorKind::SendFailed
+        );
+        for e in [
+            ExecError::WirePayloadTooLong,
+            ExecError::WirePayloadEmpty,
+            ExecError::InvalidV0Header,
+            ExecError::InvalidBeamOptions,
+        ] {
+            assert_eq!(beam_error_kind(&e), BeamErrorKind::InvalidPayload);
+        }
+        assert_eq!(
+            beam_error_kind(&ExecError::InvalidEndpoint),
+            BeamErrorKind::Other
+        );
     }
 }

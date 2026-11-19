@@ -273,7 +273,7 @@ async fn ac62_full_yellowstone_frame_stream_drives_trade_lifecycle_and_preserves
         504,
     )));
 
-    // Slot 505: Bonding-curve account update crosses +50% TakeProfit -> 701B Sell.
+    // Slot 505: Bonding-curve account update crosses +50% TakeProfit -> 767B Sell.
     script.push(ReplayScriptItem::Frame(common::curve_account_update(
         bc,
         505,

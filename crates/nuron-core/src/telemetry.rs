@@ -267,6 +267,270 @@ const _: fn() = || {
     assert_send_sync::<TelemetryRingBuffer<4096>>();
 };
 
+/// A fixed-size, copy-only record of one live Buy/Sell dispatch, emitted from
+/// the hot path and formatted/printed only on the dedicated Core-5 telemetry
+/// thread.
+///
+/// Contains no references or heap allocation so it can be pushed through a
+/// bounded channel with `try_send` without stalling shard cores 1–4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DispatchTelemetryRecord {
+    /// Slot at which the signed transaction was dispatched.
+    pub slot: u64,
+    /// `true` for a Sell, `false` for a Buy.
+    pub is_sell: bool,
+    /// The target mint (32-byte pubkey).
+    pub mint: [u8; 32],
+    /// The base58 transaction signature bytes (`wire[1..65]`).
+    pub sig: [u8; 64],
+}
+
+impl DispatchTelemetryRecord {
+    /// Build a record from a signed V0 wire (`sig = wire[1..65]`).
+    ///
+    /// Returns `None` when the wire is too short to contain a signature.
+    pub fn from_wire(slot: u64, is_sell: bool, mint: [u8; 32], wire: &[u8]) -> Option<Self> {
+        let sig: [u8; 64] = wire.get(1..65)?.try_into().ok()?;
+        Some(Self {
+            slot,
+            is_sell,
+            mint,
+            sig,
+        })
+    }
+}
+
+/// Format one dispatch record for the Core-5 telemetry logger, e.g.
+/// `[DISPATCH] side=BUY slot=123 mint=<base58> tx_sig=<base58>`.
+///
+/// This is the only place Base58 formatting happens; it must run on Core 5, not
+/// on a shard worker core.
+pub fn format_dispatch_line(record: &DispatchTelemetryRecord) -> String {
+    format!(
+        "[DISPATCH] side={} slot={} mint={} tx_sig={}",
+        if record.is_sell { "SELL" } else { "BUY" },
+        record.slot,
+        bs58::encode(record.mint).into_string(),
+        bs58::encode(record.sig).into_string(),
+    )
+}
+
+/// Why a live `Tier2Fire` Buy attempt did not reach the Beam transport.
+///
+/// Every rejection reason is tallied in a dedicated [`RuntimeCounters`] field so
+/// the Core-5 heartbeat and `print_summary` can distinguish a stale-oracle
+/// lockout from a missing-blockhash gate or a hybrid-filter miss without any
+/// stdout I/O on the shard cores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuyRejectReason {
+    /// The live SOL/USD oracle was uninitialized or stale (fail-closed).
+    OracleStale,
+    /// The chain blockhash gate was still on the startup placeholder.
+    Blockhash,
+    /// Another position was already active (single-position lock).
+    PositionActive,
+    /// The single-slot entry gate was not won.
+    SlotGate,
+    /// Any other arm/quote/patch/sign/dispatch failure.
+    Other,
+}
+
+/// The transport-level category of a failed Beam dispatch.
+///
+/// Recorded on every `BeamTransport::send` error so a live run's
+/// `print_summary` / heartbeat distinguishes an unwired transport, a rejected
+/// packet, an invalid wire payload, and a genuine send failure — not just a
+/// single opaque `packets_failed` total.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BeamErrorKind {
+    /// The live Solami Beam QUIC session is not connected
+    /// (`ExecError::LiveTransportNotWired`).
+    NotWired,
+    /// The transport rejected/timed out the send (`ExecError::BeamSendFailed`).
+    SendFailed,
+    /// The wire payload or dispatch options failed local validation
+    /// (too long / empty / bad V0 header / bad options).
+    InvalidPayload,
+    /// Any other transport-level error (I/O, deserialize, etc.).
+    Other,
+}
+
+impl BeamErrorKind {
+    /// Stable numeric code stored in [`RuntimeCounters`] (`0` = no error yet).
+    #[inline]
+    pub const fn code(self) -> u64 {
+        match self {
+            Self::NotWired => 1,
+            Self::SendFailed => 2,
+            Self::InvalidPayload => 3,
+            Self::Other => 4,
+        }
+    }
+
+    /// Stable human-readable label for the heartbeat / summary.
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NotWired => "not_wired",
+            Self::SendFailed => "send_failed",
+            Self::InvalidPayload => "payload",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Resolve a [`RuntimeCountersSnapshot::last_beam_error`] code to its label.
+#[inline]
+pub const fn beam_error_label(code: u64) -> &'static str {
+    match code {
+        1 => "not_wired",
+        2 => "send_failed",
+        3 => "payload",
+        4 => "other",
+        _ => "none",
+    }
+}
+
+/// Lock-free, cross-thread counters for live entry attempts and rejection
+/// reasons (`Fix A`/`Fix B`).
+///
+/// The counters are updated only on `Tier2Fire` decisions, on oracle-fresh tier
+/// evaluations (`reject_filter`), and on Beam dispatch errors — never per routed
+/// event — so a single `Relaxed` `fetch_add` is the entire hot-path cost. They
+/// are read only by the Core-5 telemetry threads and the shutdown summary.
+#[derive(Debug, Default)]
+pub struct RuntimeCounters {
+    buys_attempted: AtomicU64,
+    reject_oracle_stale: AtomicU64,
+    reject_blockhash: AtomicU64,
+    reject_position_active: AtomicU64,
+    reject_slot_gate: AtomicU64,
+    reject_filter: AtomicU64,
+    buy_failed: AtomicU64,
+
+    // --- Beam transport error breakdown (Fix B / requirement 2b) -----------
+    beam_errors: AtomicU64,
+    beam_error_not_wired: AtomicU64,
+    beam_error_send_failed: AtomicU64,
+    beam_error_payload: AtomicU64,
+    beam_error_other: AtomicU64,
+    /// Code of the most recent [`BeamErrorKind`] (`0` = none).
+    last_beam_error: AtomicU64,
+}
+
+impl RuntimeCounters {
+    /// Allocate an all-zero counter set.
+    pub const fn new() -> Self {
+        Self {
+            buys_attempted: AtomicU64::new(0),
+            reject_oracle_stale: AtomicU64::new(0),
+            reject_blockhash: AtomicU64::new(0),
+            reject_position_active: AtomicU64::new(0),
+            reject_slot_gate: AtomicU64::new(0),
+            reject_filter: AtomicU64::new(0),
+            buy_failed: AtomicU64::new(0),
+            beam_errors: AtomicU64::new(0),
+            beam_error_not_wired: AtomicU64::new(0),
+            beam_error_send_failed: AtomicU64::new(0),
+            beam_error_payload: AtomicU64::new(0),
+            beam_error_other: AtomicU64::new(0),
+            last_beam_error: AtomicU64::new(0),
+        }
+    }
+
+    /// Record one `Tier2Fire` Buy attempt (called before any gate).
+    #[inline]
+    pub fn record_buy_attempt(&self) {
+        self.buys_attempted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record one rejected Buy attempt and its reason.
+    #[inline]
+    pub fn record_reject(&self, reason: BuyRejectReason) {
+        let counter = match reason {
+            BuyRejectReason::OracleStale => &self.reject_oracle_stale,
+            BuyRejectReason::Blockhash => &self.reject_blockhash,
+            BuyRejectReason::PositionActive => &self.reject_position_active,
+            BuyRejectReason::SlotGate => &self.reject_slot_gate,
+            BuyRejectReason::Other => &self.buy_failed,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record one hybrid-filter (Tier-1/Tier-2 criteria) rejection on an
+    /// oracle-fresh evaluation.
+    #[inline]
+    pub fn record_filter_reject(&self) {
+        self.reject_filter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record one failed Beam dispatch and its transport-level category.
+    #[inline]
+    pub fn record_beam_error(&self, kind: BeamErrorKind) {
+        self.beam_errors.fetch_add(1, Ordering::Relaxed);
+        let counter = match kind {
+            BeamErrorKind::NotWired => &self.beam_error_not_wired,
+            BeamErrorKind::SendFailed => &self.beam_error_send_failed,
+            BeamErrorKind::InvalidPayload => &self.beam_error_payload,
+            BeamErrorKind::Other => &self.beam_error_other,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        self.last_beam_error.store(kind.code(), Ordering::Relaxed);
+    }
+
+    /// A consistent-enough point-in-time snapshot for diagnostics.
+    pub fn snapshot(&self) -> RuntimeCountersSnapshot {
+        RuntimeCountersSnapshot {
+            buys_attempted: self.buys_attempted.load(Ordering::Relaxed),
+            reject_oracle_stale: self.reject_oracle_stale.load(Ordering::Relaxed),
+            reject_blockhash: self.reject_blockhash.load(Ordering::Relaxed),
+            reject_position_active: self.reject_position_active.load(Ordering::Relaxed),
+            reject_slot_gate: self.reject_slot_gate.load(Ordering::Relaxed),
+            reject_filter: self.reject_filter.load(Ordering::Relaxed),
+            buy_failed: self.buy_failed.load(Ordering::Relaxed),
+            beam_errors: self.beam_errors.load(Ordering::Relaxed),
+            beam_error_not_wired: self.beam_error_not_wired.load(Ordering::Relaxed),
+            beam_error_send_failed: self.beam_error_send_failed.load(Ordering::Relaxed),
+            beam_error_payload: self.beam_error_payload.load(Ordering::Relaxed),
+            beam_error_other: self.beam_error_other.load(Ordering::Relaxed),
+            last_beam_error: self.last_beam_error.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// An immutable snapshot of [`RuntimeCounters`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RuntimeCountersSnapshot {
+    /// Total `Tier2Fire` Buy attempts.
+    pub buys_attempted: u64,
+    /// Attempts rejected because the SOL/USD oracle was uninitialized/stale.
+    pub reject_oracle_stale: u64,
+    /// Attempts rejected because no real chain blockhash was available.
+    pub reject_blockhash: u64,
+    /// Attempts rejected because another position was already active.
+    pub reject_position_active: u64,
+    /// Attempts rejected by the single-slot entry gate.
+    pub reject_slot_gate: u64,
+    /// Tier-1/Tier-2 hybrid-filter rejections on oracle-fresh evaluations.
+    pub reject_filter: u64,
+    /// Attempts that failed for any other (arm/quote/patch/sign/dispatch) reason.
+    pub buy_failed: u64,
+
+    /// Total failed Beam dispatches (all categories).
+    pub beam_errors: u64,
+    /// Dispatches that failed because no live QUIC session was connected.
+    pub beam_error_not_wired: u64,
+    /// Dispatches rejected/timed out by the transport.
+    pub beam_error_send_failed: u64,
+    /// Dispatches that failed local wire/options validation.
+    pub beam_error_payload: u64,
+    /// Dispatches that failed for any other transport reason.
+    pub beam_error_other: u64,
+    /// Code of the last [`BeamErrorKind`] (`0` = none); see
+    /// [`beam_error_label`].
+    pub last_beam_error: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,6 +656,103 @@ mod tests {
             assert_eq!(e.duration_ns, e.slot);
             assert_eq!(e.timestamp_ns, e.slot * 2);
         }
+    }
+
+    #[test]
+    fn dispatch_record_formats_base58_signature_and_mint() {
+        let mint = [0x11u8; 32];
+        let wire = {
+            let mut w = vec![1u8];
+            w.extend_from_slice(&[0x22u8; 64]);
+            w.push(0x80);
+            w
+        };
+        let record = DispatchTelemetryRecord::from_wire(42, false, mint, &wire).unwrap();
+        assert_eq!(record.sig, [0x22u8; 64]);
+        let line = format_dispatch_line(&record);
+        assert!(line.starts_with("[DISPATCH] side=BUY slot=42 mint="));
+        assert!(line.contains("tx_sig="));
+        assert!(line.contains(&bs58::encode(mint).into_string()));
+        assert!(line.contains(&bs58::encode([0x22u8; 64]).into_string()));
+
+        let sell = DispatchTelemetryRecord {
+            is_sell: true,
+            ..record
+        };
+        assert!(format_dispatch_line(&sell).contains("side=SELL"));
+        assert!(DispatchTelemetryRecord::from_wire(0, false, mint, &[1u8, 2, 3]).is_none());
+    }
+
+    #[test]
+    fn runtime_counters_tally_attempts_and_rejection_reasons() {
+        let c = RuntimeCounters::new();
+        assert_eq!(c.snapshot(), RuntimeCountersSnapshot::default());
+
+        c.record_buy_attempt();
+        c.record_reject(BuyRejectReason::OracleStale);
+        c.record_buy_attempt();
+        c.record_reject(BuyRejectReason::Blockhash);
+        c.record_buy_attempt();
+        c.record_reject(BuyRejectReason::PositionActive);
+        c.record_buy_attempt();
+        c.record_reject(BuyRejectReason::SlotGate);
+        c.record_buy_attempt();
+        c.record_reject(BuyRejectReason::Other);
+        c.record_filter_reject();
+        c.record_filter_reject();
+
+        let s = c.snapshot();
+        assert_eq!(s.buys_attempted, 5);
+        assert_eq!(s.reject_oracle_stale, 1);
+        assert_eq!(s.reject_blockhash, 1);
+        assert_eq!(s.reject_position_active, 1);
+        assert_eq!(s.reject_slot_gate, 1);
+        assert_eq!(s.buy_failed, 1);
+        assert_eq!(s.reject_filter, 2);
+    }
+
+    #[test]
+    fn runtime_counters_tally_beam_error_categories() {
+        let c = RuntimeCounters::new();
+        assert_eq!(c.snapshot().last_beam_error, 0);
+        assert_eq!(beam_error_label(0), "none");
+
+        c.record_beam_error(BeamErrorKind::NotWired);
+        c.record_beam_error(BeamErrorKind::SendFailed);
+        c.record_beam_error(BeamErrorKind::SendFailed);
+        c.record_beam_error(BeamErrorKind::InvalidPayload);
+        c.record_beam_error(BeamErrorKind::Other);
+
+        let s = c.snapshot();
+        assert_eq!(s.beam_errors, 5);
+        assert_eq!(s.beam_error_not_wired, 1);
+        assert_eq!(s.beam_error_send_failed, 2);
+        assert_eq!(s.beam_error_payload, 1);
+        assert_eq!(s.beam_error_other, 1);
+        assert_eq!(s.last_beam_error, BeamErrorKind::Other.code());
+        assert_eq!(beam_error_label(s.last_beam_error), "other");
+        assert_eq!(BeamErrorKind::SendFailed.label(), "send_failed");
+    }
+
+    #[test]
+    fn runtime_counters_are_shared_across_threads() {
+        let c = Arc::new(RuntimeCounters::new());
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let c = Arc::clone(&c);
+            handles.push(thread::spawn(move || {
+                for _ in 0..250 {
+                    c.record_buy_attempt();
+                    c.record_reject(BuyRejectReason::OracleStale);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let s = c.snapshot();
+        assert_eq!(s.buys_attempted, 1_000);
+        assert_eq!(s.reject_oracle_stale, 1_000);
     }
 
     #[test]

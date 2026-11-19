@@ -2,10 +2,10 @@
 //! (blueprint Section 2, Phase 4).
 //!
 //! This crate pre-derives all Pump.fun / Token / Token-2022 PDAs, compiles raw
-//! Solana V0 `VersionedTransaction` wire buffers for `PumpFun::Buy` (16
-//! accounts) and `PumpFun::Sell` (14 accounts), and patches + signs the dynamic
-//! fields (blockhash, tip account, CU price, trade params, tip lamports) with
-//! zero heap allocation on the hot path.
+//! Solana V0 `VersionedTransaction` wire buffers for the deployed 2026
+//! `PumpFun::Buy` (18 accounts, 26-byte data) and `PumpFun::Sell` (16 accounts),
+//! and patches + signs the dynamic fields (blockhash, tip account, CU price,
+//! trade params, tip lamports) with zero heap allocation on the hot path.
 //!
 //! # Crate policy
 //!
@@ -26,13 +26,13 @@ pub use byte_patcher::{
     WalletSigner,
 };
 pub use pda::{
-    derive_ata, derive_bonding_curve_pda, derive_creator_vault_pda,
-    derive_user_volume_accumulator_pda, find_program_address, create_program_address,
-    DerivedPumpAddresses, ASSOCIATED_TOKEN_PROGRAM_ID, COMPUTE_BUDGET_PROGRAM_ID,
-    MAYHEM_FEE_RECIPIENTS, PUMP_EVENT_AUTHORITY_PDA, PUMP_FEE_CONFIG_PDA, PUMP_FEE_PROGRAM_ID,
-    PUMP_GLOBAL_PDA, PUMP_GLOBAL_VOLUME_ACCUMULATOR_PDA, PUMP_MINT_AUTHORITY_PDA,
-    PUMP_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, STANDARD_FEE_RECIPIENTS, SYSTEM_PROGRAM_ID,
-    TOKEN_2022_PROGRAM_ID,
+    create_program_address, derive_ata, derive_bonding_curve_pda, derive_bonding_curve_v2_pda,
+    derive_creator_vault_pda, derive_user_volume_accumulator_pda, find_program_address,
+    DerivedPumpAddresses, ASSOCIATED_TOKEN_PROGRAM_ID, BUYBACK_FEE_RECIPIENTS,
+    COMPUTE_BUDGET_PROGRAM_ID, MAYHEM_FEE_RECIPIENTS, PUMP_EVENT_AUTHORITY_PDA,
+    PUMP_FEE_CONFIG_PDA, PUMP_FEE_PROGRAM_ID, PUMP_GLOBAL_PDA, PUMP_GLOBAL_VOLUME_ACCUMULATOR_PDA,
+    PUMP_MINT_AUTHORITY_PDA, PUMP_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, STANDARD_FEE_RECIPIENTS,
+    SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID,
 };
 pub use template::{
     ArmedBuyTemplate, ArmedSellTemplate, DecodedVersionedTransaction, MAX_WIRE_BYTES,

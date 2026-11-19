@@ -17,7 +17,7 @@ use nuron_core::config::ExecutionConfig;
 use nuron_core::curve_math::{
     INITIAL_REAL_TOKEN_RESERVES, INITIAL_VIRTUAL_SOL_RESERVES, INITIAL_VIRTUAL_TOKEN_RESERVES,
 };
-use nuron_core::telemetry::TelemetryRingBuffer;
+use nuron_core::telemetry::{DispatchTelemetryRecord, TelemetryRingBuffer};
 use nuron_core::types::{LifecycleStage, MintPubkey};
 use nuron_exec::beam_client::{RecordingBeamTransport, SolamiBeamClient};
 use nuron_exec::position_mgr::PositionManager;
@@ -124,11 +124,43 @@ pub struct Harness {
     pub table: Arc<TokenStateTable>,
     pub clock: Arc<GlobalChainClock>,
     pub manager: PositionManager<RecordingBeamTransport, 4096>,
+    /// Core-5 dispatch telemetry sink (Buy/Sell signature + mint records).
+    pub dispatch_rx: crossbeam_channel::Receiver<DispatchTelemetryRecord>,
 }
 
 impl Harness {
-    /// Build the harness with an *uninitialized* oracle (call `set_price`).
+    /// Build the harness with an *uninitialized* oracle (call `set_price`) and a
+    /// valid non-zero clock blockhash.
     pub fn new() -> Self {
+        Self::build([0x5Au8; 32], None)
+    }
+
+    /// Build the harness with the production `[0u8; 32]` startup blockhash so
+    /// the `BlockhashNotReady` gate can be exercised (`Fix B`).
+    pub fn new_without_blockhash() -> Self {
+        Self::build([0u8; 32], None)
+    }
+
+    /// Build the harness with the production `[0u8; 32]` startup blockhash and
+    /// shared runtime counters attached (`Fix B`).
+    pub fn new_without_blockhash_and_counters(
+        counters: Arc<nuron_core::telemetry::RuntimeCounters>,
+    ) -> Self {
+        Self::build([0u8; 32], Some(counters))
+    }
+
+    /// Build the harness with a valid blockhash and shared runtime counters
+    /// attached to the [`PositionManager`] (`Fix B`).
+    pub fn new_with_counters(
+        counters: Arc<nuron_core::telemetry::RuntimeCounters>,
+    ) -> Self {
+        Self::build([0x5Au8; 32], Some(counters))
+    }
+
+    fn build(
+        blockhash: [u8; 32],
+        counters: Option<Arc<nuron_core::telemetry::RuntimeCounters>>,
+    ) -> Self {
         let (signer, user) = signer_and_user();
         let execution = execution_config();
         let oracle = Arc::new(LiveSolPriceOracle::new(
@@ -141,7 +173,7 @@ impl Harness {
         let tip_rotator = Arc::new(TipRotator::new(distinct_tip_accounts()).unwrap());
         let armory = Arc::new(ArmoryCache::new(131_072, 64, user, 120_000, 75_000));
         let table = Arc::new(TokenStateTable::new(131_072, 64));
-        let clock = Arc::new(GlobalChainClock::new(0, [0x5Au8; 32], 0));
+        let clock = Arc::new(GlobalChainClock::new(0, blockhash, 0));
         let telemetry = Arc::new(TelemetryRingBuffer::<4096>::new());
         let beam = SolamiBeamClient::new(
             "quic://beam.solami.fast:8009",
@@ -150,7 +182,7 @@ impl Harness {
             telemetry,
         )
         .expect("beam client");
-        let manager = PositionManager::new(
+        let mut manager = PositionManager::new(
             signer,
             execution.clone(),
             125,
@@ -164,6 +196,11 @@ impl Harness {
             beam,
             150,
         );
+        if let Some(counters) = counters {
+            manager = manager.with_runtime_counters(counters);
+        }
+        let (dispatch_tx, dispatch_rx) = crossbeam_channel::unbounded();
+        manager = manager.with_dispatch_telemetry(dispatch_tx);
         Self {
             user,
             execution,
@@ -174,7 +211,13 @@ impl Harness {
             table,
             clock,
             manager,
+            dispatch_rx,
         }
+    }
+
+    /// Drain every Core-5 dispatch record emitted so far, in order.
+    pub fn drain_dispatches(&self) -> Vec<DispatchTelemetryRecord> {
+        self.dispatch_rx.try_iter().collect()
     }
 
     /// Set the SOL/USD price (micro-USD) at `slot`.
