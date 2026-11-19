@@ -20,8 +20,10 @@ use nuron_core::types::{LifecycleStage, MintPubkey, TokenCurveState};
 
 use nuron_core::telemetry::RuntimeCounters;
 
-use crate::oracle::{LiveSolPriceOracle, OracleThresholdSnapshot};
-use crate::state_table::{CurveArmingMeta, CurveFilterMetrics, TokenStateEntry};
+use crate::oracle::{usd_to_micro_usd, LiveSolPriceOracle, OracleThresholdSnapshot};
+use crate::state_table::{
+    slot_to_epoch_sec, CurveArmingMeta, CurveFilterMetrics, MomentumRing, TokenStateEntry,
+};
 
 /// The 5-minute rolling volume window in slots (`300_000 ms / 400 ms`).
 const VOL_5M_WINDOW_SLOTS: u64 = 750;
@@ -143,6 +145,15 @@ pub struct ResolvedStrategy {
     pub min_unique_buyers: u32,
     pub min_buyer_sol_lamports: u64,
     pub vol_5m_window_slots: u64,
+    // --- Lock-free momentum gates (Fix 1) ---------------------------------
+    pub require_buy_tick: bool,
+    /// `min_mcap_usd` in micro-USD (resolved to lamports per oracle snapshot).
+    pub min_mcap_usd_micro: u64,
+    /// `min_net_sol_inflow_30s` in lamports (`0` disables the gate).
+    pub min_net_sol_inflow_30s_lamports: u64,
+    /// `min_buy_sell_ratio_60s` in basis points (`0` disables the gate).
+    pub min_buy_sell_ratio_60s_bps: u64,
+    pub min_buy_ticks_30s: u32,
 }
 
 impl ResolvedStrategy {
@@ -163,6 +174,11 @@ impl ResolvedStrategy {
             min_unique_buyers: s.min_unique_buyers,
             min_buyer_sol_lamports: s.min_buyer_sol_lamports,
             vol_5m_window_slots: VOL_5M_WINDOW_SLOTS,
+            require_buy_tick: s.require_buy_tick,
+            min_mcap_usd_micro: usd_to_micro_usd(s.min_mcap_usd),
+            min_net_sol_inflow_30s_lamports: sol_to_lamports(s.min_net_sol_inflow_30s),
+            min_buy_sell_ratio_60s_bps: ratio_to_bps(s.min_buy_sell_ratio_60s),
+            min_buy_ticks_30s: s.min_buy_ticks_30s,
         }
     }
 }
@@ -178,6 +194,33 @@ fn sol_to_lamports(sol: f64) -> u64 {
         return u64::MAX;
     }
     lamports.round() as u64
+}
+
+/// Convert a buy/sell SOL ratio (`f64`, e.g. `2.0`) to basis points
+/// (`20_000`). Non-finite/non-positive inputs resolve to `0` (gate disabled).
+#[inline]
+fn ratio_to_bps(ratio: f64) -> u64 {
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return 0;
+    }
+    let bps = ratio * 10_000.0;
+    if bps >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        bps.round() as u64
+    }
+}
+
+/// Resolve a micro-USD threshold to lamports at `price_micro_usd` using pure
+/// integer math (zero floating point on the hot path). Returns `0` when the
+/// price is unknown (gate disabled).
+#[inline]
+fn usd_micro_to_lamports(usd_micro: u64, price_micro_usd: u64) -> u64 {
+    if price_micro_usd == 0 {
+        return 0;
+    }
+    ((usd_micro as u128 * 1_000_000_000u128) / price_micro_usd as u128).min(u64::MAX as u128)
+        as u64
 }
 
 /// Compute the signed net SOL inflow delta for a trade.
@@ -231,6 +274,15 @@ impl AlphaEvaluator {
     fn record_filter_reject(&self) {
         if let Some(c) = &self.counters {
             c.record_filter_reject();
+        }
+    }
+
+    /// Record one rejection attributable specifically to the lock-free
+    /// momentum gates (no-op without counters).
+    #[inline]
+    fn record_momentum_reject(&self) {
+        if let Some(c) = &self.counters {
+            c.record_momentum_reject();
         }
     }
 
@@ -371,13 +423,27 @@ impl AlphaEvaluator {
             self.strategy.fire_max_slot_window,
         );
 
+        // Fixed-size, lock-free momentum window: one bucket update, no
+        // allocation, no locks (Core 1-4 hot path).
+        entry
+            .momentum
+            .record(slot_to_epoch_sec(slot), delta);
+
         // Anti-dust unique-buyer bloom (only buys >= min_buyer_sol_lamports).
         if is_buy && sol_amount >= self.strategy.min_buyer_sol_lamports {
             curve.record_buyer_hash(fxhash::hash64(trader));
         }
 
         // Two-tier transition evaluation.
-        self.evaluate_tier_transitions(mint, curve, metrics, slot, meta)
+        self.evaluate_tier_transitions(
+            mint,
+            curve,
+            metrics,
+            &entry.momentum,
+            Some(delta),
+            slot,
+            meta,
+        )
     }
 
     /// Evaluate a standalone bonding-curve account update (mutating in place).
@@ -455,7 +521,17 @@ impl AlphaEvaluator {
         let recent =
             slot.saturating_sub(curve.last_updated_slot) <= self.strategy.fire_max_slot_window;
         let outcome = if recent {
-            self.evaluate_tier_transitions(mint, curve, metrics, slot, meta)
+            // Account updates carry no trade tick: `None` means the
+            // `require_buy_tick` gate blocks entries when enabled.
+            self.evaluate_tier_transitions(
+                mint,
+                curve,
+                metrics,
+                &entry.momentum,
+                None,
+                slot,
+                meta,
+            )
         } else {
             EvaluationOutcome::NoAction
         };
@@ -468,11 +544,14 @@ impl AlphaEvaluator {
 
     /// Shared Tier-1 / Tier-2 transition evaluation (used by both
     /// [`evaluate_trade`] and [`evaluate_account_update`]).
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_tier_transitions(
         &self,
         mint: MintPubkey,
         curve: &mut TokenCurveState,
         metrics: &mut CurveFilterMetrics,
+        momentum: &MomentumRing,
+        current_delta: Option<i64>,
         slot: u64,
         meta: CurveArmingMeta,
     ) -> EvaluationOutcome {
@@ -490,16 +569,27 @@ impl AlphaEvaluator {
                 if self.tier1_met(curve, metrics, &snap) {
                     curve.stage = LifecycleStage::Armed;
                     if self.tier2_met(curve, metrics, &snap, slot) {
-                        // F-09: latch the same-slot fire (immediate-promotion path).
-                        metrics.last_eval_slot = slot;
-                        return EvaluationOutcome::Tier2Fire {
-                            mint,
+                        if self.momentum_gates_met(
+                            curve,
+                            momentum,
+                            &snap,
+                            current_delta,
                             slot,
-                            also_armed: true,
-                            creator: meta.creator,
-                            token_program: meta.token_program,
-                            is_mayhem_mode: meta.is_mayhem_mode,
-                        };
+                        ) {
+                            // F-09: latch the same-slot fire (immediate-promotion
+                            // path).
+                            metrics.last_eval_slot = slot;
+                            return EvaluationOutcome::Tier2Fire {
+                                mint,
+                                slot,
+                                also_armed: true,
+                                creator: meta.creator,
+                                token_program: meta.token_program,
+                                is_mayhem_mode: meta.is_mayhem_mode,
+                            };
+                        }
+                        // Core Tier-2 passed but a momentum gate withheld entry.
+                        self.record_momentum_reject();
                     }
                     return EvaluationOutcome::Tier1Arm {
                         mint,
@@ -529,15 +619,19 @@ impl AlphaEvaluator {
                     return EvaluationOutcome::NoAction;
                 }
                 if self.tier2_met(curve, metrics, &snap, slot) {
-                    metrics.last_eval_slot = slot;
-                    return EvaluationOutcome::Tier2Fire {
-                        mint,
-                        slot,
-                        also_armed: false,
-                        creator: meta.creator,
-                        token_program: meta.token_program,
-                        is_mayhem_mode: meta.is_mayhem_mode,
-                    };
+                    if self.momentum_gates_met(curve, momentum, &snap, current_delta, slot) {
+                        metrics.last_eval_slot = slot;
+                        return EvaluationOutcome::Tier2Fire {
+                            mint,
+                            slot,
+                            also_armed: false,
+                            creator: meta.creator,
+                            token_program: meta.token_program,
+                            is_mayhem_mode: meta.is_mayhem_mode,
+                        };
+                    }
+                    // Core Tier-2 passed but a momentum gate withheld entry.
+                    self.record_momentum_reject();
                 }
                 self.record_filter_reject();
                 EvaluationOutcome::NoAction
@@ -689,6 +783,72 @@ impl AlphaEvaluator {
             && (!self.strategy.abort_on_creator_sell || curve.creator_sold_flag == 0)
     }
 
+    /// The five lock-free 60-second momentum gates (Fix 1).
+    ///
+    /// Returns `false` when any configured gate is not satisfied. Every gate is
+    /// integer-only and lock-free: the trailing 30 s / 60 s sums come from a
+    /// fixed 60-bucket in-place scan (no heap allocation, no division).
+    fn momentum_gates_met(
+        &self,
+        curve: &TokenCurveState,
+        momentum: &MomentumRing,
+        snap: &OracleThresholdSnapshot,
+        current_delta: Option<i64>,
+        slot: u64,
+    ) -> bool {
+        // Fast path: all gates disabled -> no window scan at all.
+        if !self.strategy.require_buy_tick
+            && self.strategy.min_mcap_usd_micro == 0
+            && self.strategy.min_net_sol_inflow_30s_lamports == 0
+            && self.strategy.min_buy_sell_ratio_60s_bps == 0
+            && self.strategy.min_buy_ticks_30s == 0
+        {
+            return true;
+        }
+
+        // 1. Require a positive real-SOL-inflow tick. Sell / zero-delta ticks
+        //    and tick-less account updates are hard-blocked when enabled.
+        if self.strategy.require_buy_tick {
+            match current_delta {
+                Some(delta) if delta > 0 => {}
+                _ => return false,
+            }
+        }
+
+        // 2. Market-cap floor ($6,000..=$20,000 by default); the `<= max` half
+        //    is enforced by `tier2_met`.
+        let min_mcap_lamports =
+            usd_micro_to_lamports(self.strategy.min_mcap_usd_micro, snap.sol_price_micro_usd);
+        if compute_mcap_lamports(curve.virtual_sol_reserves, curve.virtual_token_reserves)
+            < min_mcap_lamports
+        {
+            return false;
+        }
+
+        let sums = momentum.sums(slot_to_epoch_sec(slot));
+
+        // 3. Trailing 30 s net SOL inflow (buys - sells).
+        if self.strategy.min_net_sol_inflow_30s_lamports > 0 {
+            let net = sums.buy_sol_30s as i128 - sums.sell_sol_30s as i128;
+            if net < self.strategy.min_net_sol_inflow_30s_lamports as i128 {
+                return false;
+            }
+        }
+
+        // 4. Trailing 60 s buy/sell SOL ratio in basis points. Integer math only;
+        //    `sell == 0` is cleanly handled (any buy passes, no division).
+        if self.strategy.min_buy_sell_ratio_60s_bps > 0
+            && (sums.buy_sol_60s as u128) * 10_000u128
+                < (sums.sell_sol_60s as u128)
+                    * (self.strategy.min_buy_sell_ratio_60s_bps as u128)
+        {
+            return false;
+        }
+
+        // 5. Trailing 30 s positive-inflow tick count.
+        sums.buy_ticks_30s >= self.strategy.min_buy_ticks_30s
+    }
+
     /// Peak drawdown in bps (`(peak - current) * 10_000 / peak`).
     fn drawdown_bps(&self, curve: &TokenCurveState, metrics: &CurveFilterMetrics) -> u64 {
         let peak = metrics.peak_virtual_sol_reserves.max(curve.virtual_sol_reserves);
@@ -777,6 +937,12 @@ max_hold_slots = 45
         assert_eq!(r.vol_5m_window_slots, 750);
         assert_eq!(r.min_total_fees_lamports, 300_000_000);
         assert_eq!(r.fire_min_unique_buyers, 12); // max(9, 12)
+        // Momentum gates resolve from the canonical defaults.
+        assert!(r.require_buy_tick);
+        assert_eq!(r.min_mcap_usd_micro, 6_000_000_000);
+        assert_eq!(r.min_net_sol_inflow_30s_lamports, 1_500_000_000);
+        assert_eq!(r.min_buy_sell_ratio_60s_bps, 20_000);
+        assert_eq!(r.min_buy_ticks_30s, 5);
     }
 
     #[test]
@@ -1051,5 +1217,249 @@ max_hold_slots = 45
         let s = counters.snapshot();
         assert_eq!(s.reject_filter, 1, "stale oracle must not count as filter");
         assert_eq!(s.reject_oracle_stale, 1);
+    }
+}
+
+/// Fix 1: dedicated lock-free momentum-gate coverage.
+#[cfg(test)]
+mod momentum_tests {
+    use super::*;
+
+    const MINT: MintPubkey = [0xAA; 32];
+    const TRADER: [u8; 32] = [0xBB; 32];
+    const SLOT: u64 = 1_000;
+    const V_TOK: u64 = 1_070_000_000_000_000;
+    const R_TOK: u64 = 700_000_000_000_000;
+    const V_SOL: u64 = 45_000_000_000;
+
+    fn base_strategy() -> StrategyConfig {
+        nuron_core::config::NuronConfig::from_toml_str(
+            r#"
+[network]
+alchemy_grpc_url = "https://x"
+alchemy_x_token_env = "A"
+solami_beam_endpoint = "quic://x"
+solami_api_key_env = "S"
+commitment = "processed"
+[threading]
+tokio_io_cores = [0]
+shard_worker_cores = [1]
+telemetry_core = 2
+sweeper_core = 3
+channel_capacity_per_shard = 16
+[state]
+max_token_capacity = 1024
+dashmap_shards = 8
+ttl_eviction_slots = 150
+sweeper_interval_slots = 50
+[strategy]
+arm_min_virtual_sol_lamports = 32000000000
+arm_min_unique_buyers = 4
+fire_min_net_sol_inflow_lamports = 8500000000
+fire_max_slot_window = 3
+fire_min_unique_buyers = 9
+abort_on_creator_sell = true
+[execution]
+single_slot_strict = true
+buy_amount_lamports = 100000000
+max_slippage_bps = 400
+compute_unit_limit_buy = 72000
+compute_unit_limit_sell = 54000
+priority_fee_micro_lamports = 25000
+beam_tip_lamports = 1000000
+take_profit_bps = 2500
+stop_loss_bps = 1000
+max_hold_slots = 45
+"#,
+        )
+        .unwrap()
+        .strategy
+    }
+
+    /// The canonical momentum thresholds under test (`$6,000..=$20,000`,
+    /// `1.5 SOL` net / 30 s, `2:1` buy/sell / 60 s, `5` buy ticks / 30 s).
+    fn momentum_config() -> StrategyConfig {
+        let mut s = base_strategy();
+        s.require_buy_tick = true;
+        s.min_mcap_usd = 6_000.0;
+        s.min_net_sol_inflow_30s = 1.5;
+        s.min_buy_sell_ratio_60s = 2.0;
+        s.min_buy_ticks_30s = 5;
+        s
+    }
+
+    fn oracle(strategy: &StrategyConfig) -> Arc<LiveSolPriceOracle> {
+        let o = LiveSolPriceOracle::from_strategy(strategy, u64::MAX);
+        o.update_price_micro_usd(150_000_000, 0);
+        Arc::new(o)
+    }
+
+    fn evaluator(
+        strategy: &StrategyConfig,
+        counters: &Arc<RuntimeCounters>,
+    ) -> AlphaEvaluator {
+        AlphaEvaluator::new(strategy, oracle(strategy))
+            .with_runtime_counters(Arc::clone(counters))
+    }
+
+    /// An `Armed` entry satisfying every core Tier-2 criterion.
+    fn satisfied_entry() -> TokenStateEntry {
+        let mut curve = TokenCurveState::new(V_SOL, V_TOK, R_TOK, 0);
+        curve.last_updated_slot = SLOT - 1;
+        curve.net_sol_inflow_window = 8_500_000_000;
+        curve.stage = LifecycleStage::Armed;
+        for i in 0..12u64 {
+            curve.record_buyer_hash(i);
+        }
+        let mut metrics = CurveFilterMetrics::new(SLOT - 10);
+        metrics.peak_virtual_sol_reserves = V_SOL;
+        metrics.cumulative_volume_lamports = 24_000_000_000;
+        metrics.vol_5m_lamports = 6_666_666_666;
+        metrics.vol_5m_window_start_slot = SLOT - 10;
+        metrics.short_buy_lamports = 6_000_000_000;
+        metrics.short_sell_lamports = 1_000_000_000;
+        metrics.short_window_start_slot = SLOT - 10;
+        TokenStateEntry::new(curve, metrics)
+    }
+
+    /// Seed the current second's bucket with a surging tape: six 0.4 SOL buys
+    /// and one 0.5 SOL sell (net 1.9 SOL, 6 buy ticks, 4.8:1 gross ratio).
+    fn seed_surge(entry: &mut TokenStateEntry) {
+        let now = slot_to_epoch_sec(SLOT);
+        for _ in 0..6 {
+            entry.momentum.record(now, 400_000_000);
+        }
+        entry.momentum.record(now, -500_000_000);
+    }
+
+    fn fire_reason(outcome: &EvaluationOutcome) -> bool {
+        matches!(
+            *outcome,
+            EvaluationOutcome::Tier2Fire {
+                mint: MINT,
+                slot: SLOT,
+                also_armed: false,
+                ..
+            }
+        )
+    }
+
+    #[test]
+    fn combined_surging_token_passes_all_five_momentum_gates() {
+        let cfg = momentum_config();
+        let counters = Arc::new(RuntimeCounters::new());
+        let ev = evaluator(&cfg, &counters);
+        let mut entry = satisfied_entry();
+        seed_surge(&mut entry);
+
+        let outcome = ev.evaluate_trade(
+            MINT, &mut entry, &TRADER, true, 1, V_SOL, V_TOK, R_TOK, false, SLOT,
+        );
+        assert!(fire_reason(&outcome), "surging token must fire, got {outcome:?}");
+        assert_eq!(counters.snapshot().reject_momentum, 0);
+    }
+
+    #[test]
+    fn require_buy_tick_blocks_sell_ticks_and_counts_momentum_reject() {
+        let cfg = momentum_config();
+        let counters = Arc::new(RuntimeCounters::new());
+        let ev = evaluator(&cfg, &counters);
+        let mut entry = satisfied_entry();
+        seed_surge(&mut entry);
+        // Keep the core burst-inflow window satisfied after the -1 sell tick.
+        entry.curve.net_sol_inflow_window = 8_500_000_002;
+
+        let outcome = ev.evaluate_trade(
+            MINT, &mut entry, &TRADER, false, 1, V_SOL, V_TOK, R_TOK, false, SLOT,
+        );
+        assert_eq!(outcome, EvaluationOutcome::NoAction);
+        assert_eq!(entry.curve.stage, LifecycleStage::Armed);
+        let s = counters.snapshot();
+        assert_eq!(s.reject_momentum, 1, "sell tick blocked by require_buy_tick");
+        assert_eq!(s.reject_filter, 1, "rejection still counted as a filter");
+    }
+
+    #[test]
+    fn min_mcap_usd_floor_blocks_entries() {
+        let mut cfg = momentum_config();
+        cfg.min_mcap_usd = 1_000_000.0; // impossibly high floor
+        let counters = Arc::new(RuntimeCounters::new());
+        let ev = evaluator(&cfg, &counters);
+        let mut entry = satisfied_entry();
+        seed_surge(&mut entry);
+
+        let outcome = ev.evaluate_trade(
+            MINT, &mut entry, &TRADER, true, 1, V_SOL, V_TOK, R_TOK, false, SLOT,
+        );
+        assert_eq!(outcome, EvaluationOutcome::NoAction);
+        assert_eq!(counters.snapshot().reject_momentum, 1);
+    }
+
+    #[test]
+    fn min_net_sol_inflow_30s_blocks_entries() {
+        let mut cfg = momentum_config();
+        cfg.min_net_sol_inflow_30s = 3.0; // tape nets only 1.9 SOL
+        let counters = Arc::new(RuntimeCounters::new());
+        let ev = evaluator(&cfg, &counters);
+        let mut entry = satisfied_entry();
+        seed_surge(&mut entry);
+
+        let outcome = ev.evaluate_trade(
+            MINT, &mut entry, &TRADER, true, 1, V_SOL, V_TOK, R_TOK, false, SLOT,
+        );
+        assert_eq!(outcome, EvaluationOutcome::NoAction);
+        assert_eq!(counters.snapshot().reject_momentum, 1);
+    }
+
+    #[test]
+    fn min_buy_sell_ratio_60s_blocks_entries() {
+        let mut cfg = momentum_config();
+        cfg.min_buy_sell_ratio_60s = 5.0; // 4.8:1 gross fails 5:1
+        let counters = Arc::new(RuntimeCounters::new());
+        let ev = evaluator(&cfg, &counters);
+        let mut entry = satisfied_entry();
+        seed_surge(&mut entry);
+
+        let outcome = ev.evaluate_trade(
+            MINT, &mut entry, &TRADER, true, 1, V_SOL, V_TOK, R_TOK, false, SLOT,
+        );
+        assert_eq!(outcome, EvaluationOutcome::NoAction);
+        assert_eq!(counters.snapshot().reject_momentum, 1);
+    }
+
+    #[test]
+    fn min_buy_ticks_30s_blocks_entries() {
+        let mut cfg = momentum_config();
+        cfg.min_buy_ticks_30s = 10; // tape has 6 seeded + 1 current = 7
+        let counters = Arc::new(RuntimeCounters::new());
+        let ev = evaluator(&cfg, &counters);
+        let mut entry = satisfied_entry();
+        seed_surge(&mut entry);
+
+        let outcome = ev.evaluate_trade(
+            MINT, &mut entry, &TRADER, true, 1, V_SOL, V_TOK, R_TOK, false, SLOT,
+        );
+        assert_eq!(outcome, EvaluationOutcome::NoAction);
+        assert_eq!(counters.snapshot().reject_momentum, 1);
+    }
+
+    #[test]
+    fn zero_thresholds_disable_the_momentum_gates() {
+        let mut cfg = momentum_config();
+        cfg.require_buy_tick = false;
+        cfg.min_mcap_usd = 0.0;
+        cfg.min_net_sol_inflow_30s = 0.0;
+        cfg.min_buy_sell_ratio_60s = 0.0;
+        cfg.min_buy_ticks_30s = 0;
+        let counters = Arc::new(RuntimeCounters::new());
+        let ev = evaluator(&cfg, &counters);
+        // No seeded momentum ring at all: a single buy still fires.
+        let mut entry = satisfied_entry();
+
+        let outcome = ev.evaluate_trade(
+            MINT, &mut entry, &TRADER, true, 1, V_SOL, V_TOK, R_TOK, false, SLOT,
+        );
+        assert!(fire_reason(&outcome), "disabled gates must not block, got {outcome:?}");
+        assert_eq!(counters.snapshot().reject_momentum, 0);
     }
 }

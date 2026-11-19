@@ -267,6 +267,50 @@ const _: fn() = || {
     assert_send_sync::<TelemetryRingBuffer<4096>>();
 };
 
+/// A fixed-size, `Copy` exit-reason category attached to Sell dispatch
+/// telemetry (Core-5 formatting only; zero heap allocation on shard cores).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DispatchExitReason {
+    /// Not a Sell (Buy dispatch) or no exit reason recorded.
+    #[default]
+    None = 0,
+    /// `-stop_loss_bps` net stop-loss.
+    StopLoss = 1,
+    /// `+take_profit_bps` net take-profit.
+    TakeProfit = 2,
+    /// Trailing-stop exit (reserved variant).
+    TrailingStop = 3,
+    /// Two-tier time-stop.
+    TimeStop = 4,
+    /// Creator sold (emergency exit).
+    CreatorSold = 5,
+    /// Pre-graduation curve exit.
+    CurveGraduating = 6,
+    /// Any other emergency liquidation (e.g. late-fill ghost bag).
+    Emergency = 7,
+    /// An externally observed close (no exit trigger latched).
+    ExternalClose = 8,
+}
+
+impl DispatchExitReason {
+    /// Stable human-readable label rendered on the `[DISPATCH]` Sell line.
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::StopLoss => "StopLoss",
+            Self::TakeProfit => "TakeProfit",
+            Self::TrailingStop => "TrailingStop",
+            Self::TimeStop => "TimeStop",
+            Self::CreatorSold => "CreatorSold",
+            Self::CurveGraduating => "CurveGraduating",
+            Self::Emergency => "Emergency",
+            Self::ExternalClose => "ExternalClose",
+        }
+    }
+}
+
 /// A fixed-size, copy-only record of one live Buy/Sell dispatch, emitted from
 /// the hot path and formatted/printed only on the dedicated Core-5 telemetry
 /// thread.
@@ -283,36 +327,67 @@ pub struct DispatchTelemetryRecord {
     pub mint: [u8; 32],
     /// The base58 transaction signature bytes (`wire[1..65]`).
     pub sig: [u8; 64],
+    /// Why a Sell was dispatched (`None` for Buys).
+    pub exit_reason: DispatchExitReason,
+    /// Signed PnL in basis points of the entry SOL cost (`0` for Buys/unknown).
+    pub pnl_bps: i32,
 }
 
 impl DispatchTelemetryRecord {
-    /// Build a record from a signed V0 wire (`sig = wire[1..65]`).
-    ///
-    /// Returns `None` when the wire is too short to contain a signature.
-    pub fn from_wire(slot: u64, is_sell: bool, mint: [u8; 32], wire: &[u8]) -> Option<Self> {
+    /// Build a record from a signed V0 wire (`sig = wire[1..65]`) with an
+    /// explicit Sell exit reason + PnL. Returns `None` when the wire is too
+    /// short to contain a signature.
+    pub fn from_wire_with_exit(
+        slot: u64,
+        is_sell: bool,
+        mint: [u8; 32],
+        wire: &[u8],
+        exit_reason: DispatchExitReason,
+        pnl_bps: i32,
+    ) -> Option<Self> {
         let sig: [u8; 64] = wire.get(1..65)?.try_into().ok()?;
         Some(Self {
             slot,
             is_sell,
             mint,
             sig,
+            exit_reason,
+            pnl_bps,
         })
+    }
+
+    /// Build a Buy (or reason-less) record from a signed V0 wire.
+    pub fn from_wire(slot: u64, is_sell: bool, mint: [u8; 32], wire: &[u8]) -> Option<Self> {
+        Self::from_wire_with_exit(slot, is_sell, mint, wire, DispatchExitReason::None, 0)
     }
 }
 
-/// Format one dispatch record for the Core-5 telemetry logger, e.g.
-/// `[DISPATCH] side=BUY slot=123 mint=<base58> tx_sig=<base58>`.
+/// Format one dispatch record for the Core-5 telemetry logger.
+///
+/// Buys keep the backward-compatible shape
+/// `[DISPATCH] side=BUY slot=123 mint=<base58> tx_sig=<base58>`, while Sells
+/// append `exit_reason=<...> pnl_bps=<signed>`.
 ///
 /// This is the only place Base58 formatting happens; it must run on Core 5, not
 /// on a shard worker core.
 pub fn format_dispatch_line(record: &DispatchTelemetryRecord) -> String {
-    format!(
-        "[DISPATCH] side={} slot={} mint={} tx_sig={}",
-        if record.is_sell { "SELL" } else { "BUY" },
-        record.slot,
-        bs58::encode(record.mint).into_string(),
-        bs58::encode(record.sig).into_string(),
-    )
+    if record.is_sell {
+        format!(
+            "[DISPATCH] side=SELL slot={} mint={} tx_sig={} exit_reason={} pnl_bps={}",
+            record.slot,
+            bs58::encode(record.mint).into_string(),
+            bs58::encode(record.sig).into_string(),
+            record.exit_reason.label(),
+            record.pnl_bps,
+        )
+    } else {
+        format!(
+            "[DISPATCH] side=BUY slot={} mint={} tx_sig={}",
+            record.slot,
+            bs58::encode(record.mint).into_string(),
+            bs58::encode(record.sig).into_string(),
+        )
+    }
 }
 
 /// Why a live `Tier2Fire` Buy attempt did not reach the Beam transport.
@@ -406,6 +481,8 @@ pub struct RuntimeCounters {
     reject_position_active: AtomicU64,
     reject_slot_gate: AtomicU64,
     reject_filter: AtomicU64,
+    /// Entries rejected specifically by the lock-free momentum gates.
+    pub reject_momentum: AtomicU64,
     buy_failed: AtomicU64,
 
     // --- Beam transport error breakdown (Fix B / requirement 2b) -----------
@@ -428,6 +505,7 @@ impl RuntimeCounters {
             reject_position_active: AtomicU64::new(0),
             reject_slot_gate: AtomicU64::new(0),
             reject_filter: AtomicU64::new(0),
+            reject_momentum: AtomicU64::new(0),
             buy_failed: AtomicU64::new(0),
             beam_errors: AtomicU64::new(0),
             beam_error_not_wired: AtomicU64::new(0),
@@ -464,6 +542,13 @@ impl RuntimeCounters {
         self.reject_filter.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record one rejection attributable specifically to the lock-free
+    /// 60-second momentum gates.
+    #[inline]
+    pub fn record_momentum_reject(&self) {
+        self.reject_momentum.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Record one failed Beam dispatch and its transport-level category.
     #[inline]
     pub fn record_beam_error(&self, kind: BeamErrorKind) {
@@ -487,6 +572,7 @@ impl RuntimeCounters {
             reject_position_active: self.reject_position_active.load(Ordering::Relaxed),
             reject_slot_gate: self.reject_slot_gate.load(Ordering::Relaxed),
             reject_filter: self.reject_filter.load(Ordering::Relaxed),
+            reject_momentum: self.reject_momentum.load(Ordering::Relaxed),
             buy_failed: self.buy_failed.load(Ordering::Relaxed),
             beam_errors: self.beam_errors.load(Ordering::Relaxed),
             beam_error_not_wired: self.beam_error_not_wired.load(Ordering::Relaxed),
@@ -513,6 +599,9 @@ pub struct RuntimeCountersSnapshot {
     pub reject_slot_gate: u64,
     /// Tier-1/Tier-2 hybrid-filter rejections on oracle-fresh evaluations.
     pub reject_filter: u64,
+    /// Entries blocked specifically by the lock-free 60-second momentum gates
+    /// (the core Tier-1/Tier-2 criteria would otherwise allow entry).
+    pub reject_momentum: u64,
     /// Attempts that failed for any other (arm/quote/patch/sign/dispatch) reason.
     pub buy_failed: u64,
 
@@ -677,10 +766,33 @@ mod tests {
 
         let sell = DispatchTelemetryRecord {
             is_sell: true,
+            exit_reason: DispatchExitReason::StopLoss,
+            pnl_bps: -1_234,
             ..record
         };
-        assert!(format_dispatch_line(&sell).contains("side=SELL"));
+        let sell_line = format_dispatch_line(&sell);
+        assert!(sell_line.starts_with("[DISPATCH] side=SELL slot=42 mint="));
+        assert!(sell_line.contains("exit_reason=StopLoss"));
+        assert!(sell_line.contains("pnl_bps=-1234"));
+        // Buys remain backward-compatible (no exit_reason/pnl_bps fields).
+        assert!(!line.contains("exit_reason="));
+        assert!(!line.contains("pnl_bps="));
         assert!(DispatchTelemetryRecord::from_wire(0, false, mint, &[1u8, 2, 3]).is_none());
+
+        // Explicit Sell constructor surfaces the mapped reason + PnL.
+        let explicit = DispatchTelemetryRecord::from_wire_with_exit(
+            7,
+            true,
+            mint,
+            &wire,
+            DispatchExitReason::TakeProfit,
+            5_000,
+        )
+        .unwrap();
+        assert_eq!(explicit.exit_reason, DispatchExitReason::TakeProfit);
+        assert_eq!(explicit.pnl_bps, 5_000);
+        assert_eq!(DispatchExitReason::default(), DispatchExitReason::None);
+        assert_eq!(DispatchExitReason::CurveGraduating.label(), "CurveGraduating");
     }
 
     #[test]
@@ -700,6 +812,7 @@ mod tests {
         c.record_reject(BuyRejectReason::Other);
         c.record_filter_reject();
         c.record_filter_reject();
+        c.record_momentum_reject();
 
         let s = c.snapshot();
         assert_eq!(s.buys_attempted, 5);
@@ -709,6 +822,7 @@ mod tests {
         assert_eq!(s.reject_slot_gate, 1);
         assert_eq!(s.buy_failed, 1);
         assert_eq!(s.reject_filter, 2);
+        assert_eq!(s.reject_momentum, 1);
     }
 
     #[test]

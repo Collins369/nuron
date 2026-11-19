@@ -56,6 +56,12 @@ fn strategy() -> StrategyConfig {
         max_peak_drawdown_bps: 2000,
         min_unique_buyers: 12,
         min_buyer_sol_lamports: 10_000_000,
+        // Permissive momentum gates for non-momentum pipeline tests.
+        require_buy_tick: false,
+        min_mcap_usd: 0.0,
+        min_net_sol_inflow_30s: 0.0,
+        min_buy_sell_ratio_60s: 0.0,
+        min_buy_ticks_30s: 0,
     }
 }
 

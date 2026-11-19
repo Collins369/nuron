@@ -34,8 +34,8 @@ use nuron_core::curve_math::{
     quote_sell_exact_tokens_in_with_fee, INITIAL_REAL_TOKEN_RESERVES,
 };
 use nuron_core::telemetry::{
-    BeamErrorKind, BuyRejectReason, DispatchTelemetryRecord, LatencyEvent, LatencyStage,
-    RuntimeCounters,
+    BeamErrorKind, BuyRejectReason, DispatchExitReason, DispatchTelemetryRecord, LatencyEvent,
+    LatencyStage, RuntimeCounters,
 };
 use nuron_core::types::{LifecycleStage, MintPubkey};
 use nuron_ingest::router::ShardedEvent;
@@ -76,6 +76,57 @@ pub enum ExitReason {
     LateFillLiquidation,
     /// The position was closed externally (no exit trigger latched) (`F-13`).
     ExternalClose,
+}
+
+/// Minimum plausible `virtual_sol_reserves` for an active bonding-curve frame
+/// (`0.001 SOL`). Any frame below this is treated as corrupt/uninitialized so
+/// it can never drive a phantom `StopLoss`.
+const MIN_SANE_VIRTUAL_SOL_RESERVES: u64 = 1_000_000;
+/// Minimum plausible `virtual_token_reserves` for an active frame.
+const MIN_SANE_VIRTUAL_TOKEN_RESERVES: u64 = 1_000;
+
+/// Whether a reserve frame is internally consistent enough to value a position.
+#[inline]
+fn reserves_are_trustworthy(virtual_sol_reserves: u64, virtual_token_reserves: u64) -> bool {
+    virtual_sol_reserves >= MIN_SANE_VIRTUAL_SOL_RESERVES
+        && virtual_token_reserves >= MIN_SANE_VIRTUAL_TOKEN_RESERVES
+}
+
+/// The only exit allowed on an untrustworthy reserve frame: the hard time-stop.
+/// Never a phantom `StopLoss`/`TakeProfit`.
+#[inline]
+fn unknown_reserve_exit_reason(held: u64, max_hold_slots: u64) -> Option<ExitReason> {
+    if held >= max_hold_slots {
+        Some(ExitReason::TimeStop { stagnant: false })
+    } else {
+        None
+    }
+}
+
+/// Signed PnL in basis points of the entry SOL cost (`0` when unknown).
+#[inline]
+fn exit_pnl_bps(entry_sol_lamports: u64, exit_sol_lamports: u64) -> i32 {
+    if entry_sol_lamports == 0 {
+        return 0;
+    }
+    let delta = exit_sol_lamports as i128 - entry_sol_lamports as i128;
+    let bps = delta.saturating_mul(10_000) / entry_sol_lamports as i128;
+    bps.clamp(i32::MIN as i128, i32::MAX as i128) as i32
+}
+
+/// Map the internal [`ExitReason`] to the fixed-size, `Copy` Core-5 telemetry
+/// category (zero heap allocation; formatting happens only on Core 5).
+#[inline]
+fn dispatch_exit_reason(reason: ExitReason) -> DispatchExitReason {
+    match reason {
+        ExitReason::StopLoss => DispatchExitReason::StopLoss,
+        ExitReason::TakeProfit => DispatchExitReason::TakeProfit,
+        ExitReason::TimeStop { .. } => DispatchExitReason::TimeStop,
+        ExitReason::CreatorSold => DispatchExitReason::CreatorSold,
+        ExitReason::CurveGraduating => DispatchExitReason::CurveGraduating,
+        ExitReason::LateFillLiquidation => DispatchExitReason::Emergency,
+        ExitReason::ExternalClose => DispatchExitReason::ExternalClose,
+    }
 }
 
 /// A dispatched-but-unconfirmed Buy.
@@ -421,11 +472,20 @@ impl<T: BeamTransport, const N: usize> PositionManager<T, N> {
         is_sell: bool,
         mint: &[u8; 32],
         wire: &[u8],
+        exit_reason: DispatchExitReason,
+        pnl_bps: i32,
     ) {
         let Some(sender) = &self.dispatch_telemetry else {
             return;
         };
-        if let Some(record) = DispatchTelemetryRecord::from_wire(slot, is_sell, *mint, wire) {
+        if let Some(record) = DispatchTelemetryRecord::from_wire_with_exit(
+            slot,
+            is_sell,
+            *mint,
+            wire,
+            exit_reason,
+            pnl_bps,
+        ) {
             let _ = sender.try_send(record);
         }
     }
@@ -928,7 +988,14 @@ impl<T: BeamTransport, const N: usize> PositionManager<T, N> {
         }
         self.last_dispatch_ts_ns.store(now_ns(), Ordering::Release);
         self.buys_dispatched_count.fetch_add(1, Ordering::Relaxed);
-        self.emit_dispatch_telemetry(slot, false, &mint, wire.as_slice());
+        self.emit_dispatch_telemetry(
+            slot,
+            false,
+            &mint,
+            wire.as_slice(),
+            DispatchExitReason::None,
+            0,
+        );
 
         // Transition the curve stage and the active position.
         self.table.set_stage(&mint, LifecycleStage::InFlightBuy);
@@ -1380,7 +1447,20 @@ impl<T: BeamTransport, const N: usize> PositionManager<T, N> {
                 if dispatched {
                     self.last_dispatch_ts_ns.store(now_ns(), Ordering::Release);
                     self.sells_dispatched_count.fetch_add(1, Ordering::Relaxed);
-                    self.emit_dispatch_telemetry(slot, true, &sell.mint, wire.as_slice());
+                    let exit_sol = self.estimate_exit_sol(
+                        sell.token_balance,
+                        sell.last_virtual_sol_reserves,
+                        sell.last_virtual_token_reserves,
+                        sell.min_sol_output,
+                    );
+                    self.emit_dispatch_telemetry(
+                        slot,
+                        true,
+                        &sell.mint,
+                        wire.as_slice(),
+                        dispatch_exit_reason(sell.exit_reason),
+                        exit_pnl_bps(sell.entry_sol_cost_lamports, exit_sol),
+                    );
                 }
                 dispatched
             }
@@ -1534,7 +1614,16 @@ impl<T: BeamTransport, const N: usize> PositionManager<T, N> {
                 if dispatched {
                     self.last_dispatch_ts_ns.store(now_ns(), Ordering::Release);
                     self.sells_dispatched_count.fetch_add(1, Ordering::Relaxed);
-                    self.emit_dispatch_telemetry(slot, true, &pending.mint, wire.as_slice());
+                    // A late-fill ghost bag has no recorded entry cost, so PnL
+                    // is reported as 0 rather than fabricated.
+                    self.emit_dispatch_telemetry(
+                        slot,
+                        true,
+                        &pending.mint,
+                        wire.as_slice(),
+                        DispatchExitReason::Emergency,
+                        0,
+                    );
                 }
                 dispatched
             }
@@ -1650,15 +1739,15 @@ impl<T: BeamTransport, const N: usize> PositionManager<T, N> {
         if let Some(latched) = open.pending_exit {
             return Some(latched);
         }
-        // 4. Reserves genuinely unknown (F-01): only the hard time-stop may fire.
-        //    This prevents a position from being dumped by a phantom
-        //    StopLoss/TakeProfit computed on zero reserves.
-        if virtual_sol_reserves == 0 || virtual_token_reserves == 0 {
-            let held = slot.saturating_sub(open.opened_slot);
-            if held >= self.execution.max_hold_slots {
-                return Some(ExitReason::TimeStop { stagnant: false });
-            }
-            return None;
+        // 4. Reserves corrupt/unknown (F-01): only the hard time-stop may fire.
+        //    Zero, uninitialized, or absurdly small (below the sanity floor)
+        //    reserve frames must never drive a phantom StopLoss/TakeProfit; the
+        //    `CurveGraduating` check above still wins for a real graduation.
+        if !reserves_are_trustworthy(virtual_sol_reserves, virtual_token_reserves) {
+            return unknown_reserve_exit_reason(
+                slot.saturating_sub(open.opened_slot),
+                self.execution.max_hold_slots,
+            );
         }
         // 5. Net SOL valuation.
         let net_sol_out = quote_sell_exact_tokens_in_with_fee(
@@ -1754,7 +1843,20 @@ impl<T: BeamTransport, const N: usize> PositionManager<T, N> {
                 if dispatched {
                     self.last_dispatch_ts_ns.store(now_ns(), Ordering::Release);
                     self.sells_dispatched_count.fetch_add(1, Ordering::Relaxed);
-                    self.emit_dispatch_telemetry(slot, true, &mint, wire.as_slice());
+                    let exit_sol = self.estimate_exit_sol(
+                        open.token_balance,
+                        open.last_virtual_sol_reserves,
+                        open.last_virtual_token_reserves,
+                        min_sol_output,
+                    );
+                    self.emit_dispatch_telemetry(
+                        slot,
+                        true,
+                        &mint,
+                        wire.as_slice(),
+                        dispatch_exit_reason(reason),
+                        exit_pnl_bps(open.entry_sol_cost_lamports, exit_sol),
+                    );
                 }
                 dispatched
             }
@@ -2088,9 +2190,16 @@ impl<T: BeamTransport, const N: usize> PositionManager<T, N> {
                 match *state {
                     ActivePositionState::InFlightBuy(buy) if buy.mint == mint => {
                         let curve = self.curve_for(&mint);
-                        let (cv_sol, cv_tok, cr_tok) = curve
-                            .map(|c| (c.virtual_sol_reserves, c.virtual_token_reserves, c.real_token_reserves))
-                            .unwrap_or((0, 0, 0));
+                        let (cv_sol, cv_tok, cr_tok, c_sold) = curve
+                            .map(|c| {
+                                (
+                                    c.virtual_sol_reserves,
+                                    c.virtual_token_reserves,
+                                    c.real_token_reserves,
+                                    c.creator_sold_flag != 0,
+                                )
+                            })
+                            .unwrap_or((0, 0, 0, false));
                         let entry_cost = buy.actual_sol_spent_lamports.unwrap_or(buy.quoted_sol_cost_lamports);
                         self.update_state(&mut state, ActivePositionState::PositionOpen(OpenPositionState {
                             mint,
@@ -2101,7 +2210,10 @@ impl<T: BeamTransport, const N: usize> PositionManager<T, N> {
                             last_virtual_sol_reserves: cv_sol,
                             last_virtual_token_reserves: cv_tok,
                             last_real_token_reserves: cr_tok,
-                            creator_sold: false,
+                            // Fix 2a: read the live creator-sell flag from the
+                            // state table (matching the other promotion paths)
+                            // instead of hardcoding `false`.
+                            creator_sold: c_sold,
                             pending_exit: None,
                             creator: buy.creator,
                             token_program: buy.token_program,
@@ -2302,6 +2414,77 @@ mod canary_sizing_tests {
         assert_eq!(
             beam_error_kind(&ExecError::InvalidEndpoint),
             BeamErrorKind::Other
+        );
+    }
+
+    #[test]
+    fn corrupt_reserve_frames_cannot_trigger_a_phantom_stop_loss() {
+        // Real/synthetic frames from the integration suite are trusted.
+        assert!(reserves_are_trustworthy(100_000_000, 1_000_000_000));
+        assert!(reserves_are_trustworthy(
+            MIN_SANE_VIRTUAL_SOL_RESERVES,
+            MIN_SANE_VIRTUAL_TOKEN_RESERVES
+        ));
+        // Zero, uninitialized, and below-floor frames are not.
+        for (v_sol, v_tok) in [
+            (0, 1_000_000_000),
+            (MIN_SANE_VIRTUAL_SOL_RESERVES - 1, 1_000_000_000),
+            (100_000_000, 0),
+            (100_000_000, MIN_SANE_VIRTUAL_TOKEN_RESERVES - 1),
+        ] {
+            assert!(
+                !reserves_are_trustworthy(v_sol, v_tok),
+                "({v_sol}, {v_tok}) must be treated as corrupt"
+            );
+        }
+
+        // An untrustworthy frame may only ever produce the hard time-stop (at
+        // the hold ceiling) — never a StopLoss/TakeProfit.
+        assert_eq!(unknown_reserve_exit_reason(0, 225), None);
+        assert_eq!(unknown_reserve_exit_reason(224, 225), None);
+        assert_eq!(
+            unknown_reserve_exit_reason(225, 225),
+            Some(ExitReason::TimeStop { stagnant: false })
+        );
+    }
+
+    #[test]
+    fn exit_pnl_bps_is_signed_integer_math() {
+        assert_eq!(exit_pnl_bps(0, 1_000), 0);
+        assert_eq!(exit_pnl_bps(100_000_000, 100_000_000), 0);
+        assert_eq!(exit_pnl_bps(100_000_000, 150_000_000), 5_000);
+        assert_eq!(exit_pnl_bps(100_000_000, 90_000_000), -1_000);
+        assert_eq!(exit_pnl_bps(100, 0), -10_000);
+        // Saturates rather than overflowing on an extreme upside.
+        assert_eq!(exit_pnl_bps(1, u64::MAX), i32::MAX);
+    }
+
+    #[test]
+    fn dispatch_exit_reason_maps_every_internal_variant() {
+        assert_eq!(dispatch_exit_reason(ExitReason::StopLoss), DispatchExitReason::StopLoss);
+        assert_eq!(
+            dispatch_exit_reason(ExitReason::TakeProfit),
+            DispatchExitReason::TakeProfit
+        );
+        assert_eq!(
+            dispatch_exit_reason(ExitReason::TimeStop { stagnant: true }),
+            DispatchExitReason::TimeStop
+        );
+        assert_eq!(
+            dispatch_exit_reason(ExitReason::CreatorSold),
+            DispatchExitReason::CreatorSold
+        );
+        assert_eq!(
+            dispatch_exit_reason(ExitReason::CurveGraduating),
+            DispatchExitReason::CurveGraduating
+        );
+        assert_eq!(
+            dispatch_exit_reason(ExitReason::LateFillLiquidation),
+            DispatchExitReason::Emergency
+        );
+        assert_eq!(
+            dispatch_exit_reason(ExitReason::ExternalClose),
+            DispatchExitReason::ExternalClose
         );
     }
 }

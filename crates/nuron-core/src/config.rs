@@ -133,6 +133,25 @@ pub struct StrategyConfig {
     pub min_unique_buyers: u32,
     #[serde(default = "default_min_buyer_sol_lamports")]
     pub min_buyer_sol_lamports: u64,
+    // --- Lock-free 60-second momentum gates -------------------------------
+    // All fields carry `#[serde(default = "...")]` so existing minimal-TOML
+    // fixtures continue to deserialize with the conservative momentum defaults.
+    /// Require a positive-SOL-inflow tick to fire an entry (hard-blocks sell and
+    /// zero-delta ticks).
+    #[serde(default = "default_require_buy_tick")]
+    pub require_buy_tick: bool,
+    /// Minimum market-cap floor in USD (paired with `max_mcap_usd`).
+    #[serde(default = "default_min_mcap_usd")]
+    pub min_mcap_usd: f64,
+    /// Minimum trailing 30-second net SOL inflow (buys - sells) in SOL.
+    #[serde(default = "default_min_net_sol_inflow_30s")]
+    pub min_net_sol_inflow_30s: f64,
+    /// Minimum trailing 60-second buy/sell SOL ratio (e.g. `2.0` = 2:1).
+    #[serde(default = "default_min_buy_sell_ratio_60s")]
+    pub min_buy_sell_ratio_60s: f64,
+    /// Minimum number of positive-inflow ticks in the trailing 30 seconds.
+    #[serde(default = "default_min_buy_ticks_30s")]
+    pub min_buy_ticks_30s: u32,
 }
 
 fn default_max_token_age_secs() -> u64 {
@@ -167,6 +186,21 @@ fn default_min_unique_buyers() -> u32 {
 }
 fn default_min_buyer_sol_lamports() -> u64 {
     10_000_000
+}
+fn default_require_buy_tick() -> bool {
+    true
+}
+fn default_min_mcap_usd() -> f64 {
+    6000.0
+}
+fn default_min_net_sol_inflow_30s() -> f64 {
+    1.5
+}
+fn default_min_buy_sell_ratio_60s() -> f64 {
+    2.0
+}
+fn default_min_buy_ticks_30s() -> u32 {
+    5
 }
 
 impl StrategyConfig {
@@ -533,6 +567,23 @@ impl NuronConfig {
         }
         if self.strategy.min_buyer_sol_lamports == 0 {
             errors.push("[strategy].min_buyer_sol_lamports must be non-zero".to_string());
+        }
+
+        // --- Lock-free momentum gates validation --------------------------
+        if !self.strategy.min_mcap_usd.is_finite() || self.strategy.min_mcap_usd < 0.0 {
+            errors.push("[strategy].min_mcap_usd must be finite and >= 0".to_string());
+        } else if self.strategy.min_mcap_usd > self.strategy.max_mcap_usd {
+            errors.push("[strategy].min_mcap_usd must be <= max_mcap_usd".to_string());
+        }
+        if !self.strategy.min_net_sol_inflow_30s.is_finite()
+            || self.strategy.min_net_sol_inflow_30s < 0.0
+        {
+            errors.push("[strategy].min_net_sol_inflow_30s must be finite and >= 0".to_string());
+        }
+        if !self.strategy.min_buy_sell_ratio_60s.is_finite()
+            || self.strategy.min_buy_sell_ratio_60s < 0.0
+        {
+            errors.push("[strategy].min_buy_sell_ratio_60s must be finite and >= 0".to_string());
         }
 
         if self.execution.buy_amount_lamports == 0 {
@@ -1012,6 +1063,12 @@ max_hold_slots = 45
         assert_eq!(cfg.strategy.max_peak_drawdown_bps, 2000);
         assert_eq!(cfg.strategy.min_unique_buyers, 12);
         assert_eq!(cfg.strategy.min_buyer_sol_lamports, 10_000_000);
+        // Momentum gates get the canonical conservative defaults (Fix 1).
+        assert!(cfg.strategy.require_buy_tick);
+        assert_eq!(cfg.strategy.min_mcap_usd, 6000.0);
+        assert_eq!(cfg.strategy.min_net_sol_inflow_30s, 1.5);
+        assert_eq!(cfg.strategy.min_buy_sell_ratio_60s, 2.0);
+        assert_eq!(cfg.strategy.min_buy_ticks_30s, 5);
     }
 
     #[test]
@@ -1112,7 +1169,12 @@ max_hold_slots = 45
              min_short_buy_ratio_bps = 5500\n\
              max_peak_drawdown_bps = 2000\n\
              min_unique_buyers = 12\n\
-             min_buyer_sol_lamports = 10_000_000",
+             min_buyer_sol_lamports = 10_000_000\n\
+             require_buy_tick = true\n\
+             min_mcap_usd = 6000.0\n\
+             min_net_sol_inflow_30s = 1.5\n\
+             min_buy_sell_ratio_60s = 2.0\n\
+             min_buy_ticks_30s = 5",
         )
     }
 
@@ -1128,6 +1190,10 @@ max_hold_slots = 45
             ("max_peak_drawdown_bps = 2000", "max_peak_drawdown_bps = 10000", "max_peak_drawdown_bps"),
             ("min_unique_buyers = 12", "min_unique_buyers = 4", "min_unique_buyers"),
             ("min_buyer_sol_lamports = 10_000_000", "min_buyer_sol_lamports = 0", "min_buyer_sol_lamports"),
+            ("min_mcap_usd = 6000.0", "min_mcap_usd = -1.0", "min_mcap_usd"),
+            ("min_mcap_usd = 6000.0", "min_mcap_usd = 30000.0", "min_mcap_usd"),
+            ("min_net_sol_inflow_30s = 1.5", "min_net_sol_inflow_30s = -1.0", "min_net_sol_inflow_30s"),
+            ("min_buy_sell_ratio_60s = 2.0", "min_buy_sell_ratio_60s = -1.0", "min_buy_sell_ratio_60s"),
         ];
         for (from, to, needle) in cases {
             let bad = hybrid_valid_toml().replace(from, to);

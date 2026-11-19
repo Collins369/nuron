@@ -81,6 +81,7 @@ fn heartbeat_line_is_compact_stable_and_float_free() {
         reject_oracle_stale: 9,
         reject_blockhash: 4,
         reject_filter: 11,
+        reject_momentum: 6,
         beam_errors: 3,
         beam_error_not_wired: 1,
         beam_error_send_failed: 2,
@@ -93,7 +94,7 @@ fn heartbeat_line_is_compact_stable_and_float_free() {
         "heartbeat: frames=123 clock_updates=45 oracle_price_usd=150.250000 \
          oracle_age_slots=7 armed_count=3 buys_attempted=2 packets_sent=2 \
          packets_failed=1 reject_oracle_stale=9 reject_blockhash=4 reject_filter=11 \
-         beam_errors=3 beam_err_not_wired=1 beam_err_send_failed=2 \
+         reject_momentum=6 beam_errors=3 beam_err_not_wired=1 beam_err_send_failed=2 \
          beam_err_payload=0 beam_err_other=0 last_beam_error=send_failed"
     );
 
@@ -120,6 +121,7 @@ fn heartbeat_snapshot_reads_live_runtime_state() {
     counters.record_buy_attempt();
     counters.record_reject(nuron_core::telemetry::BuyRejectReason::OracleStale);
     counters.record_filter_reject();
+    counters.record_momentum_reject();
 
     // The router/frames handles normally come from the live runner; the
     // snapshot only needs their atomic values, so build them directly.
@@ -148,6 +150,7 @@ fn heartbeat_snapshot_reads_live_runtime_state() {
     assert_eq!(snap.buys_attempted, 1);
     assert_eq!(snap.reject_oracle_stale, 1);
     assert_eq!(snap.reject_filter, 1);
+    assert_eq!(snap.reject_momentum, 1);
     assert_eq!(snap.packets_sent, 0);
     assert_eq!(snap.packets_failed, 0);
     assert_eq!(snap.beam_errors, 0);

@@ -1,0 +1,11 @@
+startup validated for Canary mode (wallet=CZhyD431vuyA16n5LwfVQRHjgHzkQJjV369iGx81ND9X, grpc=https://solana-mainnet.streaming.alchemy.com/, credentials=loaded; streaming live Yellowstone gRPC)
+SOL/USD oracle pre-seeded from JSON-RPC at slot 471372498 ($ 75.311575)
+heartbeat: frames=6028 clock_updates=276 oracle_price_usd=75.271304 oracle_age_slots=95 armed_count=6 buys_attempted=0 packets_sent=0 packets_failed=0 reject_oracle_stale=0 reject_blockhash=0 reject_filter=1363 beam_errors=0 beam_err_not_wired=0 beam_err_send_failed=0 beam_err_payload=0 beam_err_other=0 last_beam_error=none
+[DISPATCH] side=BUY slot=471372661 mint=EMss2VDQHjkY2Nb8bpnVJCytrssfa5QSmiGeTseeABxE tx_sig=2JwezrFZwKA8Ukezp3u8SF5yJc1zQaDXM3yDtVGmFge4PoGaC6FckEg1NrsT6FTwb5jWs28MN7k5HFLaWUqTHtZz
+[DISPATCH] side=SELL slot=471372665 mint=EMss2VDQHjkY2Nb8bpnVJCytrssfa5QSmiGeTseeABxE tx_sig=pWr8iA8RnqJ61QwMsUDixqP626hu157qgoat7Z79TAXgnNtgCzarQRGkw2mBE6V1TtvXxMbKgNwnHyXuimr85jD
+heartbeat: frames=7142 clock_updates=330 oracle_price_usd=75.271304 oracle_age_slots=26 armed_count=7 buys_attempted=1 packets_sent=2 packets_failed=0 reject_oracle_stale=0 reject_blockhash=0 reject_filter=1582 beam_errors=0 beam_err_not_wired=0 beam_err_send_failed=0 beam_err_payload=0 beam_err_other=0 last_beam_error=none
+summary: frames_received=7142 last_processed_slot=471372666 final_slot=471372665 buys_dispatched=1 sells_dispatched=1 positions_closed=1 reconnects=0 clock_updates=330 dropped_full_events=0 parsed_events=2988 routed_events=2988 valid_blockhash=true parsed_by_shard=[555, 745, 466, 1222] routed_by_shard=[555, 745, 466, 1222] oracle_price_usd=75.271304 oracle_age_slots=26 armed_count=7 buys_attempted=1 packets_sent=2 packets_failed=0 reject_oracle_stale=0 reject_blockhash=0 reject_filter=1582 beam_errors=0 beam_err_not_wired=0 beam_err_send_failed=0 beam_err_payload=0 beam_err_other=0 last_beam_error=none
+
+thread 'main' (352672) panicked at /home/xion/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/runtime/blocking/shutdown.rs:51:21:
+Cannot drop a runtime in a context where blocking is not allowed. This happens when a runtime is dropped from within an asynchronous context.
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

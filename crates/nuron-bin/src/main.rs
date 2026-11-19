@@ -139,8 +139,8 @@ fn print_summary(report: &RuntimeExecutionReport) {
          valid_blockhash={} parsed_by_shard={:?} routed_by_shard={:?} \
          oracle_price_usd={} oracle_age_slots={} armed_count={} buys_attempted={} \
          packets_sent={} packets_failed={} reject_oracle_stale={} reject_blockhash={} \
-         reject_filter={} beam_errors={} beam_err_not_wired={} beam_err_send_failed={} \
-         beam_err_payload={} beam_err_other={} last_beam_error={}",
+         reject_filter={} reject_momentum={} beam_errors={} beam_err_not_wired={} \
+         beam_err_send_failed={} beam_err_payload={} beam_err_other={} last_beam_error={}",
         report.frames_received,
         report.last_processed_slot,
         report.final_slot,
@@ -164,6 +164,7 @@ fn print_summary(report: &RuntimeExecutionReport) {
         snap.reject_oracle_stale,
         snap.reject_blockhash,
         snap.reject_filter,
+        snap.reject_momentum,
         snap.beam_errors,
         snap.beam_error_not_wired,
         snap.beam_error_send_failed,

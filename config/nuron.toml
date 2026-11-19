@@ -36,6 +36,14 @@ min_real_sol_usd = 1000.0
 max_mcap_usd = 20000.0
 min_vol_5m_usd = 1000.0
 min_total_fees_sol = 0.3
+
+# Lock-free 60-second momentum gates (evaluated on the shard Cores 1-4)
+require_buy_tick = true
+min_mcap_usd = 6000.0
+min_net_sol_inflow_30s = 1.5
+min_buy_sell_ratio_60s = 2.0
+min_buy_ticks_30s = 5
+
 pump_fee_bps = 125
 short_window_secs = 20
 min_short_buy_ratio_bps = 5500

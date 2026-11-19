@@ -26,5 +26,8 @@ pub use oracle_refresher::{
     StaticSolUsdPriceSource, DEFAULT_REFRESH_AFTER_SLOTS, DEFAULT_REFRESH_INTERVAL,
 };
 pub use shard_worker::ShardWorker;
-pub use state_table::{CurveArmingMeta, CurveFilterMetrics, TokenStateEntry, TokenStateTable};
+pub use state_table::{
+    slot_to_epoch_sec, CurveArmingMeta, CurveFilterMetrics, MomentumBucket, MomentumRing,
+    MomentumSums, TokenStateEntry, TokenStateTable, MOMENTUM_BUCKETS, MOMENTUM_SHORT_WINDOW_SECS,
+};
 pub use sweeper::TtlSweeper;

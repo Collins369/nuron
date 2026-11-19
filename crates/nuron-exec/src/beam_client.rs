@@ -117,9 +117,28 @@ type LiveSolamiClient =
 
 /// A connected live Solami Beam session: the QUIC client plus the dedicated
 /// background runtime that drives its async `beam()` calls.
+///
+/// Both fields are `Option` so [`Drop`] can deterministically tear them down:
+/// the runtime is shut down with [`tokio::runtime::Runtime::shutdown_background`]
+/// (which never blocks and is safe **inside** another Tokio async context), and
+/// the client handle is released first. Dropping a `tokio::runtime::Runtime`
+/// through its default `Drop` inside an async context panics
+/// (`Cannot drop a runtime in a context where blocking is not allowed`).
 struct LiveBeamSession {
-    client: Arc<LiveSolamiClient>,
-    runtime: Arc<tokio::runtime::Runtime>,
+    client: Option<Arc<LiveSolamiClient>>,
+    runtime: Option<tokio::runtime::Runtime>,
+}
+
+impl Drop for LiveBeamSession {
+    fn drop(&mut self) {
+        // Release the client handle first (it only touches runtime channels).
+        self.client = None;
+        if let Some(runtime) = self.runtime.take() {
+            // Consumes the runtime without waiting for tasks and without ever
+            // blocking on the current (possibly Tokio async) thread.
+            runtime.shutdown_background();
+        }
+    }
 }
 
 /// Normalize a Solami SWQoS key into a valid Base58 *keypair* string.
@@ -499,7 +518,11 @@ impl RpcBackupLane {
 impl Drop for RpcBackupLane {
     fn drop(&mut self) {
         // Close the channel first so the worker drains queued wires and exits,
-        // then join to guarantee a clean flush at shutdown.
+        // then join to guarantee a clean flush at shutdown. The
+        // `reqwest::blocking::Client` (and its internal Tokio runtime) is
+        // constructed *and* dropped entirely inside the `nuron-rpc-backup` OS
+        // thread, so this join never drops a blocking client / runtime on a
+        // Tokio async thread.
         self.sender.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -660,7 +683,7 @@ impl LiveSolamiBeamTransport {
     /// [`ExecError::InvalidKeypair`] instead of panicking inside the SDK.
     pub async fn connect(&self) -> Result<Self, ExecError> {
         let key = normalize_swqos_key(&self.api_key)?;
-        let runtime = Arc::new(
+        let mut runtime = Some(
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -672,7 +695,10 @@ impl LiveSolamiBeamTransport {
         let (tx, rx) = tokio::sync::oneshot::channel();
         // Drive the build on the dedicated runtime so this works whether or not
         // the caller is already inside a Tokio runtime.
-        runtime.spawn(async move {
+        let Some(rt) = runtime.as_ref() else {
+            return Err(ExecError::BeamSendFailed);
+        };
+        rt.spawn(async move {
             let result = solami::builder()
                 .with_beam(&key)
                 .beam_region(region)
@@ -681,10 +707,17 @@ impl LiveSolamiBeamTransport {
                 .await;
             let _ = tx.send(result);
         });
-        let client: LiveSolamiClient = rx
-            .await
-            .map_err(|_| ExecError::BeamSendFailed)?
-            .map_err(|_| ExecError::BeamSendFailed)?;
+        let client: LiveSolamiClient = match rx.await {
+            Ok(Ok(client)) => client,
+            _ => {
+                // Never let the runtime drop through its default `Drop` inside
+                // an async context on the failure path.
+                if let Some(rt) = runtime.take() {
+                    rt.shutdown_background();
+                }
+                return Err(ExecError::BeamSendFailed);
+            }
+        };
 
         Ok(Self {
             region: self.region,
@@ -693,7 +726,7 @@ impl LiveSolamiBeamTransport {
             packets_sent: AtomicU64::new(0),
             packets_failed: AtomicU64::new(0),
             live: Some(LiveBeamSession {
-                client: Arc::new(client),
+                client: Some(Arc::new(client)),
                 runtime,
             }),
             rpc_backup: self.rpc_backup.clone(),
@@ -703,7 +736,9 @@ impl LiveSolamiBeamTransport {
     /// Whether a live Solami QUIC session is currently connected.
     #[inline]
     pub fn is_connected(&self) -> bool {
-        self.live.is_some()
+        self.live
+            .as_ref()
+            .is_some_and(|session| session.client.is_some() && session.runtime.is_some())
     }
 
     /// The pinned region.
@@ -841,11 +876,16 @@ impl BeamTransport for LiveSolamiBeamTransport {
             lane.dispatch(&request.wire);
         }
 
-        let client = Arc::clone(&session.client);
+        let (Some(client), Some(runtime)) = (session.client.as_ref(), session.runtime.as_ref())
+        else {
+            self.packets_failed.fetch_add(1, Ordering::Relaxed);
+            return Err(ExecError::LiveTransportNotWired);
+        };
+        let client = Arc::clone(client);
         let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<bool>(1);
         // Dispatch on the dedicated runtime so blocking here is safe even when
         // the caller is a non-Tokio pinned `ShardWorker` thread.
-        session.runtime.spawn(async move {
+        runtime.spawn(async move {
             let ok = client.beam(&tx).await.is_ok();
             let _ = done_tx.send(ok);
         });
@@ -1282,6 +1322,38 @@ mod tests {
             live.connect().await,
             Err(ExecError::InvalidKeypair)
         ));
+    }
+
+    #[tokio::test]
+    async fn live_session_drops_cleanly_inside_async_context() {
+        // Regression for the Tokio runtime-drop shutdown panic: a connected
+        // session owns a dedicated multi-thread runtime whose default `Drop`
+        // panics inside an async context. Construct one (client `None` keeps the
+        // test hermetic) and drop the whole transport from inside `#[tokio::test]`.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .thread_name("nuron-beam-drop-test")
+            .build()
+            .expect("dedicated runtime builds");
+        let transport = LiveSolamiBeamTransport {
+            region: Region::Fra,
+            endpoint: FRA_BEAM_ENDPOINT.to_string(),
+            api_key: "k".to_string(),
+            packets_sent: AtomicU64::new(0),
+            packets_failed: AtomicU64::new(0),
+            live: Some(LiveBeamSession {
+                client: None,
+                runtime: Some(runtime),
+            }),
+            rpc_backup: RpcBackupLane::new("https://127.0.0.1:1")
+                .ok()
+                .map(Arc::new),
+        };
+        assert!(!transport.is_connected(), "no client handle -> not connected");
+        // Must not panic ("Cannot drop a runtime in a context where blocking is
+        // not allowed"); `shutdown_background` makes this a clean teardown.
+        drop(transport);
     }
 
     #[test]

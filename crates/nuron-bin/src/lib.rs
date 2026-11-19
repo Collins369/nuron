@@ -313,6 +313,8 @@ pub struct RuntimeTelemetrySnapshot {
     pub reject_blockhash: u64,
     /// Tier-1/Tier-2 hybrid-filter rejections on oracle-fresh evaluations.
     pub reject_filter: u64,
+    /// Entries blocked specifically by the lock-free momentum gates.
+    pub reject_momentum: u64,
     /// Total failed Beam dispatches (all transport categories).
     pub beam_errors: u64,
     /// Dispatches that failed because no live QUIC session was connected.
@@ -352,6 +354,8 @@ pub struct HeartbeatSnapshot {
     pub reject_blockhash: u64,
     /// Rejection-reason counters.
     pub reject_filter: u64,
+    /// Rejection-reason counters (momentum-gate subset).
+    pub reject_momentum: u64,
     /// Beam transport error breakdown.
     pub beam_errors: u64,
     /// Beam transport error breakdown.
@@ -377,14 +381,14 @@ pub fn format_micro_usd(micro_usd: u64) -> String {
 /// The exact key set and order are stable so operators (and tests) can parse
 /// the line: `frames`, `clock_updates`, `oracle_price_usd`, `oracle_age_slots`,
 /// `armed_count`, `buys_attempted`, `packets_sent`, `packets_failed`,
-/// `reject_oracle_stale`, `reject_blockhash`, `reject_filter`, plus the Beam
-/// transport error breakdown (`beam_errors`, per-category counts, and
-/// `last_beam_error`).
+/// `reject_oracle_stale`, `reject_blockhash`, `reject_filter`,
+/// `reject_momentum`, plus the Beam transport error breakdown
+/// (`beam_errors`, per-category counts, and `last_beam_error`).
 pub fn format_heartbeat(snapshot: &HeartbeatSnapshot) -> String {
     format!(
         "heartbeat: frames={} clock_updates={} oracle_price_usd={} oracle_age_slots={} \
          armed_count={} buys_attempted={} packets_sent={} packets_failed={} \
-         reject_oracle_stale={} reject_blockhash={} reject_filter={} \
+         reject_oracle_stale={} reject_blockhash={} reject_filter={} reject_momentum={} \
          beam_errors={} beam_err_not_wired={} beam_err_send_failed={} \
          beam_err_payload={} beam_err_other={} last_beam_error={}",
         snapshot.frames,
@@ -398,6 +402,7 @@ pub fn format_heartbeat(snapshot: &HeartbeatSnapshot) -> String {
         snapshot.reject_oracle_stale,
         snapshot.reject_blockhash,
         snapshot.reject_filter,
+        snapshot.reject_momentum,
         snapshot.beam_errors,
         snapshot.beam_error_not_wired,
         snapshot.beam_error_send_failed,
@@ -1042,6 +1047,7 @@ impl<B: BeamTransport + Send + Sync + 'static> NuronRuntime<B> {
                 reject_oracle_stale: counters_snapshot.reject_oracle_stale,
                 reject_blockhash: counters_snapshot.reject_blockhash,
                 reject_filter: counters_snapshot.reject_filter,
+                reject_momentum: counters_snapshot.reject_momentum,
                 beam_errors: counters_snapshot.beam_errors,
                 beam_error_not_wired: counters_snapshot.beam_error_not_wired,
                 beam_error_send_failed: counters_snapshot.beam_error_send_failed,
@@ -1117,6 +1123,7 @@ pub fn heartbeat_snapshot<B: BeamTransport + Send + Sync + 'static, const N: usi
         reject_oracle_stale: rejections.reject_oracle_stale,
         reject_blockhash: rejections.reject_blockhash,
         reject_filter: rejections.reject_filter,
+        reject_momentum: rejections.reject_momentum,
         beam_errors: rejections.beam_errors,
         beam_error_not_wired: rejections.beam_error_not_wired,
         beam_error_send_failed: rejections.beam_error_send_failed,

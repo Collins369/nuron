@@ -30,6 +30,11 @@ fn strategy() -> StrategyConfig {
         max_peak_drawdown_bps: 2000,
         min_unique_buyers: 12,
         min_buyer_sol_lamports: 10_000_000,
+        require_buy_tick: false,
+        min_mcap_usd: 0.0,
+        min_net_sol_inflow_30s: 0.0,
+        min_buy_sell_ratio_60s: 0.0,
+        min_buy_ticks_30s: 0,
     }
 }
 
@@ -46,11 +51,12 @@ fn ac33_curve_filter_metrics_is_exactly_64_bytes() {
 }
 
 #[test]
-fn ac33_token_state_entry_is_two_cache_lines() {
-    // `TokenCurveState` stays 64 bytes (Phase 1) and `CurveFilterMetrics` adds a
-    // second 64-byte cache line (CC-03).
+fn ac33_token_state_entry_embeds_the_momentum_ring() {
+    // `TokenCurveState` stays 64 bytes (Phase 1), `CurveFilterMetrics` adds a
+    // second 64-byte cache line (CC-03), and the fixed-size 60-second momentum
+    // ring adds 1440 bytes padded to the 1600-byte `align(64)` boundary.
     assert_eq!(size_of::<nuron_core::types::TokenCurveState>(), 64);
-    assert_eq!(size_of::<TokenStateEntry>(), 128);
+    assert_eq!(size_of::<TokenStateEntry>(), 1600);
     assert_eq!(align_of::<TokenStateEntry>(), 64);
 }
 
